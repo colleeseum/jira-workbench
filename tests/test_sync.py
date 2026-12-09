@@ -10,6 +10,7 @@ from jira_workbench.sync import (
     build_index_jql,
     build_manifest,
     component_slug,
+    detect_deleted_issues,
     find_existing_issue,
     issue_key_sort_key,
     issue_project_key,
@@ -17,6 +18,7 @@ from jira_workbench.sync import (
     normalize_issue,
     normalize_work_items,
     read_json,
+    remove_deleted_issues,
     status_category_key,
     sync_project,
     write_json,
@@ -112,6 +114,28 @@ class FakeJiraClientWithoutIndexUpdated(FakeJiraClient):
     ) -> list[dict[str, Any]]:
         self.calls.append(("enhanced_jql_get_list_of_tickets", jql, fields, limit))
         return [{"key": "SAT-1"}, {"key": "SAT-2"}]
+
+
+class FakeJiraClientRecordingExpand(FakeJiraClient):
+    """FakeJiraClient's own recorded calls deliberately omit `expand` (its
+    3-tuple shape, e.g. ("get_issue", "SAT-1", "*all"), is asserted on
+    verbatim by several other tests) -- this subclass captures it
+    separately instead of changing that shared shape."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.expand_seen: list[str | None] = []
+
+    def get_issue(
+        self,
+        issue_id_or_key: str,
+        fields: str | list | tuple | set | None = None,
+        properties: str | None = None,
+        update_history: bool = True,
+        expand: str | None = None,
+    ) -> Any:
+        self.expand_seen.append(expand)
+        return super().get_issue(issue_id_or_key, fields, properties, update_history, expand)
 
 
 def test_normalize_work_items_accepts_common_shapes() -> None:
@@ -304,8 +328,23 @@ def test_sync_project_writes_component_layout_and_manifest(tmp_path: Path) -> No
     assert manifest["workItems"][0]["priority"] == "Medium"
     assert manifest["workItems"][0]["assignee"] == "Serge Colle"
     assert manifest["workItems"][0]["epic"] == "SAT-100"
-    assert "[3/6] Syncing changed issues... 1/2 SAT-1 changed=0 unchanged=0" in progress
-    assert "[3/6] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0" in progress
+    assert "[3/7] Syncing changed issues... 1/2 SAT-1 changed=0 unchanged=0" in progress
+    assert "[3/7] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0" in progress
+
+
+def test_sync_project_fetches_each_issue_with_its_changelog(tmp_path: Path) -> None:
+    # expand="changelog" -- written verbatim into issue.json (sync.py does
+    # no filtering of the raw API response) so view.py's last_changed_by/
+    # resolved_by have something to read on the Detail page, since Jira's
+    # plain issue fields carry no "updated by"/"resolved by" person.
+    client = FakeJiraClientRecordingExpand()
+
+    sync_project(SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path), client, progress=None)
+
+    # 3 calls, not 2 -- backfill_missing_parents also tries SAT-1's parent
+    # (SAT-100, per FakeJiraClient's own docstring not independently
+    # fetchable), with the same expand.
+    assert client.expand_seen == ["changelog"] * 3
 
 
 class FakeJiraClientWithFetchableEpic(FakeJiraClient):
@@ -597,3 +636,365 @@ def test_build_manifest_orders_work_items_by_issue_number(tmp_path: Path) -> Non
 
     assert [item["key"] for item in manifest["workItems"]] == ["SAT-9", "SAT-10", "SAT-100"]
     assert manifest["components"][0]["workItems"] == ["SAT-9", "SAT-10", "SAT-100"]
+
+
+class FakeJiraClientForDeletionCheck(FakeJiraClient):
+    """Controls both JQL shapes sync.py's deleted-issue detection issues:
+    the plain project-index query (via `index_keys`) and the `key in
+    (...)` disambiguation query (via `still_exists_keys`) used to tell a
+    genuine Jira deletion apart from an issue that merely aged out of this
+    sync's own history_months cutoff."""
+
+    def __init__(self, index_keys: list[str] | None = None, still_exists_keys: set[str] = frozenset()) -> None:
+        super().__init__()
+        self.index_keys = ["SAT-1", "SAT-2"] if index_keys is None else index_keys
+        self.still_exists_keys = still_exists_keys
+
+    def enhanced_jql_get_list_of_tickets(
+        self,
+        jql: str,
+        fields: str | list[str] = "*all",
+        limit: int | None = None,
+        expand: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self.calls.append(("enhanced_jql_get_list_of_tickets", jql, fields, limit))
+        if "key in (" in jql:
+            return [{"key": key} for key in self.still_exists_keys]
+        return [
+            {"key": key, "fields": {"updated": f"2026-07-20T00:00:0{key[-1]}.000+0000"}} for key in self.index_keys
+        ]
+
+
+def test_detect_deleted_issues_flags_a_key_missing_from_both_the_index_and_a_direct_lookup(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+
+    client.still_exists_keys = set()
+    deleted, shadow_protected = detect_deleted_issues(tmp_path, "SAT", client, {"SAT-1"})
+
+    assert deleted == ["SAT-2"]
+    assert shadow_protected == []
+
+
+def test_detect_deleted_issues_leaves_a_key_alone_if_jira_still_has_it(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+
+    client.still_exists_keys = {"SAT-2"}
+    deleted, shadow_protected = detect_deleted_issues(tmp_path, "SAT", client, {"SAT-1"})
+
+    assert deleted == []
+    assert shadow_protected == []
+
+
+def test_detect_deleted_issues_reports_but_does_not_flag_a_key_with_unpushed_edits(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+    write_json(tmp_path / "components/_unassigned/SAT-2/shadow.json", {"key": "SAT-2", "fields": {}})
+
+    client.still_exists_keys = set()
+    deleted, shadow_protected = detect_deleted_issues(tmp_path, "SAT", client, {"SAT-1"})
+
+    assert deleted == []
+    assert shadow_protected == ["SAT-2"]
+
+
+def test_detect_deleted_issues_returns_nothing_when_no_candidates_are_missing(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+
+    deleted, shadow_protected = detect_deleted_issues(tmp_path, "SAT", client, {"SAT-1", "SAT-2"})
+
+    assert deleted == []
+    assert shadow_protected == []
+    assert not any("key in (" in call[1] for call in client.calls if call[0] == "enhanced_jql_get_list_of_tickets")
+
+
+def test_remove_deleted_issues_deletes_the_local_directory(tmp_path: Path) -> None:
+    client = FakeJiraClient()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+    directory = tmp_path / "components/_unassigned/SAT-2"
+    assert directory.exists()
+
+    removed = remove_deleted_issues(tmp_path, ["SAT-2"])
+
+    assert removed == ["SAT-2"]
+    assert not directory.exists()
+
+
+def test_remove_deleted_issues_refuses_to_delete_a_directory_with_a_shadow(tmp_path: Path) -> None:
+    client = FakeJiraClient()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+    directory = tmp_path / "components/_unassigned/SAT-2"
+    write_json(directory / "shadow.json", {"key": "SAT-2", "fields": {}})
+
+    removed = remove_deleted_issues(tmp_path, ["SAT-2"])
+
+    assert removed == []
+    assert directory.exists()
+
+
+def test_sync_project_removes_a_locally_synced_issue_deleted_in_jira(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    config = SyncConfig(project="SAT", jira_dir=tmp_path)
+    sync_project(config, client, progress=None)
+    assert (tmp_path / "components/_unassigned/SAT-2/issue.json").exists()
+
+    client.index_keys = ["SAT-1"]
+    client.still_exists_keys = set()
+    progress: list[str] = []
+    result = sync_project(config, client, progress=progress.append)
+
+    assert result.deleted_keys == ("SAT-2",)
+    assert result.shadow_protected_deleted_keys == ()
+    assert not (tmp_path / "components/_unassigned/SAT-2").exists()
+    assert any("Removed 1 item(s) deleted in Jira: SAT-2" in line for line in progress)
+
+
+def test_sync_project_keeps_a_deleted_issue_with_unpushed_edits_and_reports_it(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    config = SyncConfig(project="SAT", jira_dir=tmp_path)
+    sync_project(config, client, progress=None)
+    write_json(tmp_path / "components/_unassigned/SAT-2/shadow.json", {"key": "SAT-2", "fields": {}})
+
+    client.index_keys = ["SAT-1"]
+    client.still_exists_keys = set()
+    progress: list[str] = []
+    result = sync_project(config, client, progress=progress.append)
+
+    assert result.deleted_keys == ()
+    assert result.shadow_protected_deleted_keys == ("SAT-2",)
+    assert (tmp_path / "components/_unassigned/SAT-2/issue.json").exists()
+    assert any("kept locally" in line and "SAT-2" in line for line in progress)
+
+
+def test_sync_project_does_not_delete_an_issue_that_merely_aged_out_of_history_months(tmp_path: Path) -> None:
+    client = FakeJiraClientForDeletionCheck()
+    config = SyncConfig(project="SAT", jira_dir=tmp_path)
+    sync_project(config, client, progress=None)
+
+    client.index_keys = ["SAT-1"]
+    client.still_exists_keys = {"SAT-2"}
+    result = sync_project(config, client, progress=None)
+
+    assert result.deleted_keys == ()
+    assert result.shadow_protected_deleted_keys == ()
+    assert (tmp_path / "components/_unassigned/SAT-2/issue.json").exists()
+
+
+def test_sync_project_refreshes_assignees_components_and_boards(tmp_path: Path, monkeypatch: Any) -> None:
+    # One sync should leave every metadata cache `jira-wb meta refresh`
+    # covers fresh -- boards last, after the manifest exists, since
+    # refresh_boards_api recomputes each item's board membership.
+    import jira_workbench.metadata as metadata
+
+    calls: list[str] = []
+
+    def fake_assignees(jira_dir: Path, project: str, client: Any) -> dict[str, Any]:
+        calls.append(f"assignees:{project}")
+        return {"assignees": [{"displayName": "New Person"}], "source": "internal-access-api"}
+
+    def fake_field_options(jira_dir: Path, project: str, field_id: str, client: Any) -> dict[str, Any]:
+        calls.append(f"components:{project}:{field_id}")
+        return {"options": [{"value": "a"}, {"value": "b"}]}
+
+    def fake_boards(jira_dir: Path, project: str, client: Any, component_field: str) -> dict[str, Any]:
+        assert (jira_dir / "manifest.json").exists()
+        calls.append(f"boards:{project}")
+        return {"boards": [{"name": "SAT board"}]}
+
+    monkeypatch.setattr(metadata, "refresh_assignees_api", fake_assignees)
+    monkeypatch.setattr(metadata, "refresh_component_field_options_api", fake_field_options)
+    monkeypatch.setattr(metadata, "refresh_boards_api", fake_boards)
+
+    result = sync_project(
+        SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path),
+        FakeJiraClient(),
+        progress=None,
+    )
+
+    assert calls == ["assignees:SAT", "components:SAT:customfield_10071", "boards:SAT"]
+    assert (result.assignee_count, result.component_count, result.board_count) == (1, 2, 1)
+
+
+def test_sync_project_survives_metadata_refresh_failures(tmp_path: Path, monkeypatch: Any) -> None:
+    import jira_workbench.metadata as metadata
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("nope")
+
+    for name in ("refresh_assignees_api", "refresh_component_field_options_api", "refresh_boards_api"):
+        monkeypatch.setattr(metadata, name, boom)
+    progress: list[str] = []
+
+    result = sync_project(
+        SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path),
+        FakeJiraClient(),
+        progress=progress.append,
+    )
+
+    assert result.work_item_count == 2
+    assert (result.assignee_count, result.component_count, result.board_count) == (None, None, None)
+    assert any("assignee refresh skipped: nope" in line for line in progress)
+    assert any("board refresh skipped: nope" in line for line in progress)
+
+
+# --- serve --watch quick sync ------------------------------------------------
+
+
+class FakeQuickClient(FakeJiraClient):
+    """A Jira whose "changed since" query returns `changed` (key -> updated)."""
+
+    def __init__(self, changed: dict[str, str]) -> None:
+        super().__init__()
+        self.changed = changed
+
+    def enhanced_jql_get_list_of_tickets(self, jql: str, fields: Any = "*all", limit: Any = None, expand: Any = None) -> Any:
+        self.calls.append(("enhanced_jql_get_list_of_tickets", jql, fields, limit))
+        return [{"key": key, "fields": {"updated": updated}} for key, updated in self.changed.items()]
+
+    def get_issue(self, issue_id_or_key: str, fields: Any = None, properties: Any = None, update_history: bool = True, expand: Any = None) -> Any:
+        issue = super().get_issue(issue_id_or_key, fields=fields, expand=expand)
+        if issue_id_or_key in self.changed:
+            issue["fields"]["updated"] = self.changed[issue_id_or_key]
+            issue["fields"]["summary"] = f"Changed {issue_id_or_key}"
+        return issue
+
+
+def _initial_sync(tmp_path: Path) -> None:
+    sync_project(SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path), FakeJiraClient(), progress=None)
+
+
+def test_build_changed_since_jql_keeps_each_projects_history_cutoff() -> None:
+    from jira_workbench.sync import QuickSyncProject, build_changed_since_jql
+
+    jql = build_changed_since_jql([QuickSyncProject("SAT", history_months=6), QuickSyncProject("PLAT")], 7)
+
+    assert jql == (
+        "((project=SAT AND (statusCategory != Done OR statuscategorychangedate >= -180d)) OR (project=PLAT))"
+        " AND updated >= -7m ORDER BY key"
+    )
+
+
+def test_quick_sync_with_no_changes_costs_one_request_and_writes_nothing(tmp_path: Path, monkeypatch: Any) -> None:
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+
+    _initial_sync(tmp_path)
+    manifest_before = (tmp_path / "manifest.json").read_text()
+    client = FakeQuickClient({})
+
+    result = quick_sync(tmp_path, [QuickSyncProject("SAT", "customfield_10071")], client, since_minutes=7)
+
+    assert result.changed_keys == ()
+    assert [call[0] for call in client.calls] == ["enhanced_jql_get_list_of_tickets"]
+    assert (tmp_path / "manifest.json").read_text() == manifest_before
+
+
+def test_quick_sync_fetches_only_changed_issues_and_patches_index(tmp_path: Path, monkeypatch: Any) -> None:
+    import jira_workbench.metadata as metadata
+    from jira_workbench import db
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+
+    _initial_sync(tmp_path)
+    board_refreshes: list[str] = []
+    monkeypatch.setattr(
+        metadata, "refresh_boards_api", lambda jira_dir, project, client, field: board_refreshes.append(project) or {"boards": []}
+    )
+    # SAT-1 is unchanged (same `updated` as on disk -- the overlapping
+    # window re-reports it); SAT-2 really changed.
+    client = FakeQuickClient({"SAT-1": "2026-07-20T00:00:01.000+0000", "SAT-2": "2026-11-17T10:00:00.000+0000"})
+
+    result = quick_sync(tmp_path, [QuickSyncProject("SAT", "customfield_10071")], client, since_minutes=7)
+
+    assert result.changed_keys == ("SAT-2",)
+    assert ("get_issue", "SAT-1", "*all") not in client.calls
+    assert read_json(tmp_path / "components/_unassigned/SAT-2/issue.json")["fields"]["summary"] == "Changed SAT-2"
+    manifest = read_json(tmp_path / "manifest.json")
+    assert [item["key"] for item in manifest["workItems"]] == ["SAT-1", "SAT-2"]
+    assert next(item for item in manifest["workItems"] if item["key"] == "SAT-2")["updated"] == "2026-11-17T10:00:00.000+0000"
+    conn = db.connect(tmp_path)
+    try:
+        title = conn.execute("SELECT title FROM items WHERE external_key = 'SAT-2'").fetchone()["title"]
+    finally:
+        conn.close()
+    assert title == "Changed SAT-2"
+    assert board_refreshes == ["SAT"]
+
+
+def test_quick_sync_preserves_shadow_edits(tmp_path: Path) -> None:
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+
+    _initial_sync(tmp_path)
+    write_json(tmp_path / "components/_unassigned/SAT-2/shadow.json", {"fields": {"summary": "local edit"}})
+
+    quick_sync(
+        tmp_path,
+        [QuickSyncProject("SAT", "customfield_10071")],
+        FakeQuickClient({"SAT-2": "2026-11-17T10:00:00.000+0000"}),
+        since_minutes=7,
+    )
+
+    assert read_json(tmp_path / "components/_unassigned/SAT-2/shadow.json") == {"fields": {"summary": "local edit"}}
+
+
+def test_sync_lock_non_blocking_reports_busy(tmp_path: Path) -> None:
+    import pytest
+
+    from jira_workbench.sync import SyncLockBusy, sync_lock
+
+    with sync_lock(tmp_path):
+        with pytest.raises(SyncLockBusy):
+            with sync_lock(tmp_path, blocking=False):
+                pass
+    with sync_lock(tmp_path, blocking=False):
+        pass
+
+
+def test_quick_sync_ignores_issues_from_unconfigured_projects(tmp_path: Path) -> None:
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+
+    _initial_sync(tmp_path)
+    client = FakeQuickClient({"OTHER-1": "2026-11-17T10:00:00.000+0000"})
+
+    result = quick_sync(tmp_path, [QuickSyncProject("SAT", "customfield_10071")], client, since_minutes=7)
+
+    assert result.changed_keys == ()
+    assert not any(call[0] == "get_issue" for call in client.calls)
+
+
+def test_quick_sync_moves_an_issue_whose_component_changed(tmp_path: Path, monkeypatch: Any) -> None:
+    import jira_workbench.metadata as metadata
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+
+    _initial_sync(tmp_path)
+    monkeypatch.setattr(metadata, "refresh_boards_api", lambda *args: {"boards": []})
+
+    class MovingClient(FakeQuickClient):
+        def get_issue(self, issue_id_or_key: str, **kwargs: Any) -> Any:
+            issue = super().get_issue(issue_id_or_key, **kwargs)
+            issue["fields"]["customfield_10071"] = {"value": "Platform"}
+            return issue
+
+    quick_sync(
+        tmp_path,
+        [QuickSyncProject("SAT", "customfield_10071")],
+        MovingClient({"SAT-2": "2026-11-17T10:00:00.000+0000"}),
+        since_minutes=7,
+    )
+
+    assert (tmp_path / "components/platform/SAT-2/issue.json").exists()
+    assert not (tmp_path / "components/_unassigned/SAT-2").exists()
+    manifest = read_json(tmp_path / "manifest.json")
+    assert next(item for item in manifest["workItems"] if item["key"] == "SAT-2")["component"] == "platform"
+    assert {c["component"]: c["workItems"] for c in manifest["components"]}["platform"] == ["SAT-2"]
+
+
+def test_update_manifest_items_builds_a_full_manifest_when_none_exists(tmp_path: Path) -> None:
+    from jira_workbench.sync import update_manifest_items
+
+    _initial_sync(tmp_path)
+    (tmp_path / "manifest.json").unlink()
+
+    update_manifest_items(tmp_path, ["SAT-2"])
+
+    assert [item["key"] for item in read_json(tmp_path / "manifest.json")["workItems"]] == ["SAT-1", "SAT-2"]

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import jira_workbench.cli
+import jira_workbench.freshdesk
 import jira_workbench.service
 from jira_workbench.cli import (
     main,
@@ -140,31 +141,31 @@ def test_sync_progress_printer_rewrites_issue_progress_on_tty() -> None:
     stream = _FakeStream()
     progress = sync_progress_printer(stream)
 
-    progress("[3/6] Syncing changed issues... 1/2 SAT-1 changed=0 unchanged=0")
-    progress("[3/6] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0")
-    progress("[4/6] Building manifest...")
+    progress("[3/7] Syncing changed issues... 1/2 SAT-1 changed=0 unchanged=0")
+    progress("[3/7] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0")
+    progress("[6/7] Building manifest...")
 
-    assert "\r[3/6] Syncing changed issues... 1/2 SAT-1 changed=0 unchanged=0" in stream.output
-    assert "\r[3/6] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0" in stream.output
-    assert "\n[4/6] Building manifest...\n" in stream.output
+    assert "\r[3/7] Syncing changed issues... 1/2 SAT-1 changed=0 unchanged=0" in stream.output
+    assert "\r[3/7] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0" in stream.output
+    assert "\n[6/7] Building manifest...\n" in stream.output
 
 
 def test_sync_progress_printer_prefixes_every_line_with_the_project() -> None:
     stream = _FakeStream()
     progress = sync_progress_printer(stream, project="PLAT")
 
-    progress("[1/6] Refreshing project metadata...")
+    progress("[1/7] Refreshing project metadata...")
 
-    assert stream.output == "PLAT [1/6] Refreshing project metadata...\n"
+    assert stream.output == "PLAT [1/7] Refreshing project metadata...\n"
 
 
 def test_sync_progress_printer_project_prefix_also_applies_to_tty_rewrite() -> None:
     stream = _FakeStream()
     progress = sync_progress_printer(stream, project="PLAT")
 
-    progress("[3/6] Syncing changed issues... 1/2 PLAT-1 changed=0 unchanged=0")
+    progress("[3/7] Syncing changed issues... 1/2 PLAT-1 changed=0 unchanged=0")
 
-    assert "\rPLAT [3/6] Syncing changed issues... 1/2 PLAT-1 changed=0 unchanged=0" in stream.output
+    assert "\rPLAT [3/7] Syncing changed issues... 1/2 PLAT-1 changed=0 unchanged=0" in stream.output
 
 
 def test_sync_force_flag_threads_through_to_sync_config(tmp_path: Path, monkeypatch) -> None:
@@ -197,6 +198,119 @@ def test_sync_force_flag_threads_through_to_sync_config(tmp_path: Path, monkeypa
 
     assert captured_configs[0].force is True
     assert captured_configs[1].force is False
+
+
+def test_sync_source_freshdesk_force_flag_threads_through(tmp_path: Path, monkeypatch) -> None:
+    captured_force: list[bool] = []
+
+    def fake_sync_freshdesk_source(settings, jira_dir, client, *, force=False, progress=None):
+        captured_force.append(force)
+        from jira_workbench.freshdesk import FreshdeskSyncResult
+
+        return FreshdeskSyncResult(ticket_count=0, changed_count=0)
+
+    monkeypatch.setattr(jira_workbench.freshdesk, "FreshdeskClient", lambda settings, **kwargs: object())
+    monkeypatch.setattr(jira_workbench.freshdesk, "sync_freshdesk_source", fake_sync_freshdesk_source)
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(
+        "\n".join(
+            [
+                f'jira_dir = "{tmp_path / "jira"}"',
+                "[[sources]]",
+                'kind = "freshdesk"',
+                'domain = "acme"',
+                'api_key = "key"',
+            ]
+        )
+    )
+
+    assert jira_workbench.cli.main(["--config", str(config_path), "sync", "--source", "freshdesk", "--force"]) == 0
+    assert jira_workbench.cli.main(["--config", str(config_path), "sync", "--source", "freshdesk"]) == 0
+
+    assert captured_force == [True, False]
+
+
+@pytest.mark.parametrize("source", [None, "all", "jira", "freshdesk"])
+@pytest.mark.parametrize("has_jira", [True, False])
+def test_sync_selects_configured_source_kinds(tmp_path: Path, monkeypatch, source, has_jira) -> None:
+    from jira_workbench.freshdesk import FreshdeskSyncResult
+    from jira_workbench.sync import SyncResult
+
+    calls = []
+
+    def sync_jira(config, client, progress=None):
+        calls.append(("jira", config.force))
+        return SyncResult(work_item_count=0, changed_count=0, skipped_count=0)
+
+    def sync_freshdesk(settings, jira_dir, client, *, force=False, progress=None):
+        assert jira_dir == tmp_path / "jira"
+        calls.append((settings.slug, force))
+        return FreshdeskSyncResult(ticket_count=0, changed_count=0)
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda config: object())
+    monkeypatch.setattr(jira_workbench.cli, "sync_project", sync_jira)
+    monkeypatch.setattr(jira_workbench.freshdesk, "FreshdeskClient", lambda settings, **kw: object())
+    monkeypatch.setattr(jira_workbench.freshdesk, "sync_freshdesk_source", sync_freshdesk)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        f'jira_dir = "{tmp_path / "jira"}"\n'
+        + ('project = "SAT"\njira_url = "https://example.atlassian.net"\n'
+           'jira_email = "user@example.com"\njira_api_token = "token"\n' if has_jira else "")
+        + '\n'.join(
+            f'[[sources]]\nkind = "freshdesk"\nslug = "{slug}"\ndomain = "acme"\napi_key = "key"'
+            for slug in ("support", "helpdesk")
+        )
+    )
+    argv = ["--config", str(config_path), "sync", "--force"]
+    if source:
+        argv += ["--source", source]
+    expected = []
+    if has_jira and source != "freshdesk":
+        expected.append(("jira", True))
+    if source != "jira":
+        expected.extend([("support", True), ("helpdesk", True)])
+    assert main(argv) == (2 if source == "jira" and not has_jira else 0)
+    assert calls == expected
+
+
+@pytest.mark.parametrize("failure", ["jira", "jira_config", "freshdesk", "ticket"])
+def test_sync_all_reports_failures_and_continues(tmp_path: Path, monkeypatch, failure) -> None:
+    from jira_workbench.freshdesk import FreshdeskError, FreshdeskSyncResult
+    from jira_workbench.sync import SyncError, SyncResult
+
+    calls = []
+
+    def sync_jira(config, client, progress=None):
+        calls.append("jira")
+        if failure == "jira":
+            raise SyncError("Jira unavailable")
+        return SyncResult(work_item_count=0, changed_count=0, skipped_count=0)
+
+    def sync_freshdesk(settings, jira_dir, client, **kwargs):
+        calls.append(settings.slug)
+        if settings.slug == "support":
+            if failure == "freshdesk":
+                raise FreshdeskError("Freshdesk unavailable")
+            if failure == "ticket":
+                return FreshdeskSyncResult(ticket_count=1, changed_count=0, failed_keys=("FD-1",))
+        return FreshdeskSyncResult(ticket_count=0, changed_count=0)
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda config: object())
+    monkeypatch.setattr(jira_workbench.cli, "sync_project", sync_jira)
+    monkeypatch.setattr(jira_workbench.freshdesk, "FreshdeskClient", lambda settings, **kw: object())
+    monkeypatch.setattr(jira_workbench.freshdesk, "sync_freshdesk_source", sync_freshdesk)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        f'jira_dir = "{tmp_path / "jira"}"\nproject = "SAT"\n'
+        + ('' if failure == "jira_config" else
+           'jira_url = "https://example.atlassian.net"\njira_email = "user@example.com"\njira_api_token = "token"\n')
+        + '\n'.join(
+            f'[[sources]]\nkind = "freshdesk"\nslug = "{slug}"\ndomain = "acme"\napi_key = "key"'
+            for slug in ("support", "helpdesk")
+        )
+    )
+    assert main(["--config", str(config_path), "sync"]) == (2 if failure == "jira_config" else 1)
+    assert calls == ([] if failure == "jira_config" else ["jira"]) + ["support", "helpdesk"]
 
 
 def test_sync_reads_config_file_and_flags_override(tmp_path: Path, capsys, monkeypatch) -> None:
@@ -295,7 +409,7 @@ def test_sync_multi_project_run_prefixes_progress_lines_with_the_project(
 
     def fake_sync_project(config, client, progress=None):
         if progress:
-            progress("[1/6] Refreshing project metadata...")
+            progress("[1/7] Refreshing project metadata...")
         return SyncResult(work_item_count=0, changed_count=0, skipped_count=0, version_count=0)
 
     monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: object())
@@ -321,8 +435,8 @@ def test_sync_multi_project_run_prefixes_progress_lines_with_the_project(
 
     captured = capsys.readouterr()
     assert code == 0
-    assert "SAT [1/6] Refreshing project metadata..." in captured.err
-    assert "OTHERPROJ [1/6] Refreshing project metadata..." in captured.err
+    assert "SAT [1/7] Refreshing project metadata..." in captured.err
+    assert "OTHERPROJ [1/7] Refreshing project metadata..." in captured.err
 
 
 def test_sync_single_project_run_does_not_prefix_progress_lines(tmp_path: Path, capsys, monkeypatch) -> None:
@@ -330,7 +444,7 @@ def test_sync_single_project_run_does_not_prefix_progress_lines(tmp_path: Path, 
 
     def fake_sync_project(config, client, progress=None):
         if progress:
-            progress("[1/6] Refreshing project metadata...")
+            progress("[1/7] Refreshing project metadata...")
         return SyncResult(work_item_count=0, changed_count=0, skipped_count=0, version_count=0)
 
     monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: object())
@@ -352,8 +466,8 @@ def test_sync_single_project_run_does_not_prefix_progress_lines(tmp_path: Path, 
 
     captured = capsys.readouterr()
     assert code == 0
-    assert "[1/6] Refreshing project metadata...\n" in captured.err
-    assert "SAT [1/6]" not in captured.err
+    assert "[1/7] Refreshing project metadata...\n" in captured.err
+    assert "SAT [1/7]" not in captured.err
 
 
 def test_sync_writes_project_registry_even_for_a_single_project_sync(
@@ -1870,3 +1984,204 @@ def test_meta_ctrl_c_exits_without_traceback(tmp_path: Path, monkeypatch, capsys
     assert code == 130
     assert "Traceback" not in captured.err
 
+
+
+def _capture_serve(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    def fake_serve(jira_dir: Path, host: str, port: int, config: object, config_path: object, *, background_sync: object = None) -> None:
+        captured["background_sync"] = background_sync
+
+    monkeypatch.setattr(jira_workbench.cli, "serve", fake_serve)
+    return captured
+
+
+def test_serve_watch_builds_a_background_syncer_from_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        'jira_url = "https://example.atlassian.net"\njira_email = "me@example.com"\njira_api_token = "t"\n'
+        'project = "SAT"\n\n[serve]\nhost = "127.0.0.1"\nport = 8765\nfull_refresh_interval = 1800\n'
+    )
+    captured = _capture_serve(monkeypatch)
+
+    code = main(["--config", str(config_path), "serve", "--jira-dir", str(tmp_path / "jira"), "--watch", "--refresh-interval", "120"])
+
+    assert code == 0
+    syncer = captured["background_sync"]
+    assert syncer is not None
+    assert (syncer.interval, syncer.full_interval, syncer.idle_after) == (120, 1800, 900)
+
+
+def test_serve_without_watch_has_no_background_syncer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('[serve]\nhost = "127.0.0.1"\nport = 8765\nwatch = true\n')
+    captured = _capture_serve(monkeypatch)
+
+    # watch = true in config but no Jira credentials -> warns, serves anyway.
+    assert main(["--config", str(config_path), "serve", "--jira-dir", str(tmp_path / "jira")]) == 0
+    assert captured["background_sync"] is None
+    assert main(["--config", str(config_path), "serve", "--jira-dir", str(tmp_path / "jira"), "--no-watch"]) == 0
+    assert captured["background_sync"] is None
+
+
+# --- serve --watch wiring (build_background_sync) ------------------------------
+
+_WATCH_CONFIG = (
+    'jira_url = "https://example.atlassian.net"\njira_email = "me@example.com"\njira_api_token = "t"\n\n'
+    '[[projects]]\nkey = "SAT"\ndefault = true\ncomponent_field = "customfield_10071"\nhistory_months = 6\n\n'
+    '[[projects]]\nkey = "PLAT"\n'
+)
+
+
+def _watch_syncer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync_project_fn: object) -> object:
+    from jira_workbench.cli import build_background_sync
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_WATCH_CONFIG)
+    registry_writes: list[object] = []
+    monkeypatch.setattr(jira_workbench.cli, "api_client_from_config", lambda key, *creds: (key, f"client-{key}"))
+    monkeypatch.setattr(jira_workbench.cli, "sync_project", sync_project_fn)
+    monkeypatch.setattr(jira_workbench.cli, "write_project_registry", lambda *args: registry_writes.append(args))
+    syncer = build_background_sync(load_config(config_path), tmp_path / "jira")
+    assert syncer is not None
+    syncer.registry_writes = registry_writes  # type: ignore[attr-defined]
+    return syncer
+
+
+def test_background_quick_check_queries_every_project_with_its_own_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jira_workbench.sync import QuickSyncResult
+
+    seen: dict[str, object] = {}
+
+    def fake_quick_sync(jira_dir: Path, projects: list, client: object, *, since_minutes: int) -> QuickSyncResult:
+        seen.update(projects=projects, client=client, since=since_minutes)
+        return QuickSyncResult(changed_keys=("SAT-1", "PLAT-2"))
+
+    monkeypatch.setattr(jira_workbench.cli, "quick_sync", fake_quick_sync)
+    syncer = _watch_syncer(tmp_path, monkeypatch, sync_project_fn=None)
+
+    assert syncer._quick(7) == 2
+    assert seen["since"] == 7
+    assert seen["client"] == "client-SAT"
+    assert [(p.project, p.component_field, p.history_months) for p in seen["projects"]] == [
+        ("SAT", "customfield_10071", 6),
+        ("PLAT", "components", None),
+    ]
+
+
+def test_background_full_refresh_syncs_every_project_and_counts_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jira_workbench.sync import SyncResult
+
+    synced: list[str] = []
+
+    def fake_sync_project(config: object, client: object, progress: object = None) -> SyncResult:
+        synced.append(config.project)
+        return SyncResult(work_item_count=5, changed_count=2, skipped_count=3, deleted_keys=("X-1",))
+
+    syncer = _watch_syncer(tmp_path, monkeypatch, fake_sync_project)
+
+    assert syncer._full() == 6  # (2 changed + 1 deleted) per project
+    assert synced == ["SAT", "PLAT"]
+    assert len(syncer.registry_writes) == 1
+
+
+def test_background_full_refresh_tolerates_one_failing_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from jira_workbench.sync import SyncResult
+
+    def fake_sync_project(config: object, client: object, progress: object = None) -> SyncResult:
+        if config.project == "PLAT":
+            raise RuntimeError("no permission")
+        return SyncResult(work_item_count=1, changed_count=1, skipped_count=0)
+
+    syncer = _watch_syncer(tmp_path, monkeypatch, fake_sync_project)
+
+    assert syncer._full() == 1
+    assert "background sync: PLAT: no permission" in capsys.readouterr().err
+
+
+def test_background_full_refresh_fails_when_every_project_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_sync_project(config: object, client: object, progress: object = None) -> object:
+        raise RuntimeError(f"{config.project} down")
+
+    syncer = _watch_syncer(tmp_path, monkeypatch, fake_sync_project)
+
+    with pytest.raises(RuntimeError, match="SAT: SAT down; PLAT: PLAT down"):
+        syncer._full()
+
+
+# --- jira-wb sync: lock and summary --------------------------------------------
+
+
+def _sync_config(tmp_path: Path) -> Path:
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(
+        'project = "SAT"\njira_url = "https://example.atlassian.net"\n'
+        'jira_email = "user@example.com"\njira_api_token = "token"\n'
+    )
+    return config_path
+
+
+def test_sync_waits_for_a_running_background_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import threading
+
+    from jira_workbench.sync import SyncResult, sync_lock
+
+    jira_dir = tmp_path / "jira"
+    holder_has_lock = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def hold_lock() -> None:
+        with sync_lock(jira_dir):
+            holder_has_lock.set()
+            release.wait(5)
+            order.append("background done")
+
+    def fake_sync_project(config: object, client: object, progress: object = None) -> SyncResult:
+        order.append("cli sync")
+        return SyncResult(work_item_count=0, changed_count=0, skipped_count=0)
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: object())
+    monkeypatch.setattr(jira_workbench.cli, "sync_project", fake_sync_project)
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert holder_has_lock.wait(5)
+    threading.Timer(0.3, release.set).start()
+
+    code = main(["--config", str(_sync_config(tmp_path)), "sync", "--jira-dir", str(jira_dir)])
+    holder.join(5)
+
+    assert code == 0
+    assert order == ["background done", "cli sync"]
+    assert "waiting for another sync" in capsys.readouterr().err
+
+
+def test_sync_summary_reports_metadata_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from jira_workbench.sync import SyncResult
+
+    def fake_sync_project(config: object, client: object, progress: object = None) -> SyncResult:
+        return SyncResult(
+            work_item_count=4, changed_count=1, skipped_count=3, version_count=2,
+            assignee_count=9, component_count=None, board_count=3,
+        )
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: object())
+    monkeypatch.setattr(jira_workbench.cli, "sync_project", fake_sync_project)
+
+    assert main(["--config", str(_sync_config(tmp_path)), "sync", "--jira-dir", str(tmp_path / "jira")]) == 0
+
+    out = capsys.readouterr().out
+    assert "2 versions cached, 9 assignees, 3 boards)" in out
+    assert "components" not in out  # skipped refresh -> no count shown

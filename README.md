@@ -119,6 +119,28 @@ host = "127.0.0.1"
 port = 8765
 ```
 
+`jira-wb sync` syncs all configured Jira projects and Freshdesk sources.
+Each Jira project sync also refreshes that project's metadata caches —
+versions, assignees (project Access members), components, and boards —
+so `jira-wb meta refresh` is only needed to refresh metadata without
+syncing issues. A metadata refresh failure is reported but never aborts
+the issue sync.
+Use `jira-wb sync --source jira` or `jira-wb sync --source freshdesk` to sync
+only one source kind. `--force` applies to both; `--project` and other
+Jira options only affect Jira sync. A Freshdesk-only configuration needs no
+Jira project or credentials.
+
+To include Freshdesk, add a source to `config.toml`:
+
+```toml
+[[sources]]
+kind = "freshdesk"
+domain = "acme" # The subdomain in acme.freshdesk.com.
+api_key = "..."
+```
+
+Freshdesk sync is read-only and stores tickets under `jira_dir/freshdesk/`.
+
 ### Multiple projects
 
 `project = "SAT"` above is shorthand for a single, default, read-write project.
@@ -230,6 +252,56 @@ Then open:
 
 ```text
 http://127.0.0.1:8765
+```
+
+Inline edits in the work-item list retain the scroll position when the list reloads.
+
+In the work-item list, a sub-task always appears directly under its parent, whatever the sort,
+swimlane, or board section. It stays in its parent's swimlane even when its own value differs. A
+sub-task whose parent is filtered out shows in its normal sorted position.
+
+With a board selected and Scope set to **(any scope)**, the list adds a **Scope** column with an
+Active/Backlog pill per row. Picking the other value moves the issue on that board in Jira
+immediately, the same as dragging it between the Active and Backlog sections; it is not a staged
+local edit.
+
+A work item's detail page lists its children in the same grid as the work-item list, with the
+same inline row editors (type, status, component, summary, priority, assignee, fix version); an
+edit there returns to the parent's detail page. The `+` next to **Children** opens New Issue with
+the item preset as the parent, and component, fix version, priority, and assignee prefilled from
+it. Sub-tasks show no Children section, and read-only projects show the grid without editors or `+`.
+
+To keep the cache fresh while the server runs, add `--watch` (or set
+`watch = true` under `[serve]`):
+
+```bash
+jira-wb serve --watch
+```
+
+It refreshes in two tiers, keeping load on Jira minimal:
+
+- **Quick check, every 5 minutes**: a single "updated in the last N minutes"
+  query across all configured projects. When nothing changed, that one
+  request is the whole cost. Changed issues are fetched like a normal sync
+  (local shadow edits are preserved) and only their entries are re-indexed.
+- **Full refresh, every hour**: the same work as `jira-wb sync` — this also
+  picks up deleted issues, metadata (versions, assignees, components), and
+  board changes that don't touch an issue's `updated` time.
+
+The background refresh pauses after 15 minutes without UI activity and
+resumes on the next page load (the status indicator's own polling doesn't
+count). It backs off on errors (honoring Jira's `Retry-After` on rate
+limits), and never overlaps a manual `jira-wb sync` — whichever starts
+second waits or skips. The sidebar shows when it last synced, with a
+reload link once items have changed; pages never reload on their own.
+Freshdesk sources are not refreshed in the background.
+
+```toml
+[serve]
+watch = true
+refresh_interval = 300        # seconds between quick checks
+full_refresh_interval = 3600  # seconds between full refreshes
+idle_pause = 900              # pause after this long without UI activity
 ```
 
 Refresh and inspect cached Jira project metadata:

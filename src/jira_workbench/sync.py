@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,6 +73,11 @@ class SyncResult:
     skipped_count: int
     version_count: int = 0
     backfilled_parent_count: int = 0
+    deleted_keys: tuple[str, ...] = ()
+    shadow_protected_deleted_keys: tuple[str, ...] = ()
+    assignee_count: int | None = None
+    component_count: int | None = None
+    board_count: int | None = None
 
 
 def utc_now() -> str:
@@ -269,6 +275,80 @@ def fetch_work_item_index(
     return normalize_work_items(payload)
 
 
+def _chunked(items: list[str], size: int) -> Iterator[list[str]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def detect_deleted_issues(
+    jira_dir: Path,
+    project: str,
+    client: JiraSyncClient,
+    fresh_keys: set[str],
+) -> tuple[list[str], list[str]]:
+    """Finds locally-synced issues that no longer exist in Jira at all.
+
+    A key indexed locally but missing from `fresh_keys` (this sync's own
+    fresh index fetch) isn't necessarily deleted -- it can simply have aged
+    out of `history_months`'s cutoff (an old Done issue Jira still has, just
+    not listed by this sync's own scoped JQL). Disambiguates with one extra
+    `key in (...)` query, scoped to just the candidates and ignoring
+    history_months entirely: a key Jira still returns there is still real,
+    just out of this sync's scope; only a key Jira no longer returns at all
+    is a genuine deletion. Queried in batches to stay well under Jira's JQL
+    clause-length limits regardless of how many candidates there are.
+
+    Returns (genuinely_deleted, shadow_protected): the second list is
+    genuinely-deleted keys deliberately left untouched -- they still carry
+    an unpushed local shadow.json, so the caller must report them, never
+    silently delete their local files.
+    """
+    from . import db as _db
+
+    components_dir = jira_dir / "components"
+    local_keys = _db.project_item_keys(jira_dir, project)
+    candidates = sorted(local_keys - fresh_keys)
+    if not candidates:
+        return [], []
+
+    still_exists: set[str] = set()
+    for batch in _chunked(candidates, 200):
+        jql = f"project={project} AND key in ({', '.join(batch)})"
+        payload = client.enhanced_jql_get_list_of_tickets(jql, fields=["key"])
+        still_exists.update(
+            item.get("key") for item in normalize_work_items(payload) if isinstance(item.get("key"), str)
+        )
+
+    genuinely_deleted = []
+    shadow_protected = []
+    for key in candidates:
+        if key in still_exists:
+            continue
+        existing = find_existing_issue(components_dir, key)
+        has_shadow = existing is not None and (existing.parent / "shadow.json").exists()
+        (shadow_protected if has_shadow else genuinely_deleted).append(key)
+    return genuinely_deleted, shadow_protected
+
+
+def remove_deleted_issues(jira_dir: Path, keys: list[str]) -> list[str]:
+    """Deletes the local directory for each confirmed-deleted key, skipping
+    (never deleting) any that carry a shadow.json -- belt-and-suspenders on
+    top of detect_deleted_issues already excluding shadow-protected keys,
+    in case one appeared between detection and this call. Returns the keys
+    actually removed."""
+    components_dir = jira_dir / "components"
+    removed = []
+    for key in keys:
+        existing = find_existing_issue(components_dir, key)
+        if existing is None:
+            continue
+        if (existing.parent / "shadow.json").exists():
+            continue
+        shutil.rmtree(existing.parent)
+        removed.append(key)
+    return removed
+
+
 def issue_attachments(issue: dict[str, Any]) -> Any:
     fields = issue.get("fields")
     if isinstance(fields, dict) and isinstance(fields.get("attachment"), list):
@@ -420,9 +500,9 @@ def backfill_missing_parents(
         progressed = False
         for index, key in enumerate(missing_keys, start=1):
             if progress:
-                progress(f"[4/6] Backfilling parents excluded by the history cutoff... {index}/{total} {key}")
+                progress(f"[5/7] Backfilling parents excluded by the history cutoff... {index}/{total} {key}")
             try:
-                issue = normalize_issue(client.get_issue(key, fields="*all"), key)
+                issue = normalize_issue(client.get_issue(key, fields="*all", expand="changelog"), key)
             except Exception as exc:
                 unfetchable.add(key)
                 if progress:
@@ -443,6 +523,40 @@ def backfill_missing_parents(
     return backfilled
 
 
+def write_synced_issue(
+    components_dir: Path,
+    client: JiraSyncClient,
+    key: str,
+    issue: dict[str, Any],
+    component_field: str,
+    existing: Path | None,
+) -> None:
+    """Writes one freshly fetched issue into its component directory,
+    moving it if its component changed and carrying over any local shadow
+    edit -- shared by the full sync and the background quick sync."""
+    component = component_slug(issue, component_field)
+    dest = components_dir / component / key
+    old_dest = existing.parent if existing is not None else None
+    shadow = None
+    if old_dest is not None:
+        shadow_path = old_dest / "shadow.json"
+        if shadow_path.exists():
+            shadow = read_json(shadow_path)
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    write_json(dest / "issue.json", issue)
+    write_json(dest / "comments.json", fetch_issue_comments(client, key))
+    write_json(dest / "attachments.json", issue_attachments(issue))
+    write_json(dest / "sync.json", {"key": key, "component": component, "syncedAt": utc_now()})
+    if shadow is not None:
+        write_json(dest / "shadow.json", shadow)
+
+    if old_dest is not None and old_dest != dest and old_dest.exists():
+        shutil.rmtree(old_dest)
+
+
 def sync_project(
     config: SyncConfig,
     client: JiraSyncClient,
@@ -454,7 +568,7 @@ def sync_project(
     components_dir.mkdir(parents=True, exist_ok=True)
 
     if progress:
-        progress("[1/6] Refreshing project metadata...")
+        progress("[1/7] Refreshing project metadata...")
     from .issue import fetch_all_field_names
     from .metadata import refresh_versions_api, remember_field_names
 
@@ -477,13 +591,22 @@ def sync_project(
         if progress:
             progress(f"field name refresh skipped: {exc}")
 
+    # Everything `jira-wb meta refresh` covers is refreshed here too, so one
+    # sync leaves no metadata cache stale (users added to the project's
+    # Access page, new component options, ...). Each step is best-effort:
+    # a metadata failure is reported but never aborts the issue sync.
+    # Boards are refreshed later, after the manifest is rebuilt, because
+    # refresh_boards_api recomputes every item's board membership.
+    assignee_count = _refresh_assignees(jira_dir, config.project, client, progress)
+    component_count = _refresh_components(jira_dir, config.project, config.component_field, client, progress)
+
     if progress:
-        progress("[2/6] Refreshing project index...")
+        progress("[2/7] Refreshing project index...")
     work_items = fetch_work_item_index(config.project, client, history_months=config.history_months)
     write_json(jira_dir / "project.json", work_items)
 
     if progress:
-        progress("[3/6] Syncing changed issues...")
+        progress("[3/7] Syncing changed issues...")
     changed = 0
     skipped = 0
     total = len(work_items)
@@ -494,7 +617,7 @@ def sync_project(
 
         if progress:
             progress(
-                f"[3/6] Syncing changed issues... {index}/{total} {key} "
+                f"[3/7] Syncing changed issues... {index}/{total} {key} "
                 f"changed={changed} unchanged={skipped}"
             )
 
@@ -506,7 +629,13 @@ def sync_project(
                 skipped += 1
                 continue
 
-        issue = normalize_issue(client.get_issue(key, fields="*all"), key)
+        # expand="changelog" -- Jira's issue fields alone carry no
+        # "updated by"/"resolved by" person, only timestamps; the embedded
+        # changelog (written verbatim into issue.json below, no extra
+        # plumbing needed) is what view.py's last_changed_by/resolved_by
+        # read from for the Detail page. Free-riding on this same call
+        # already made for every changed issue, not a separate request.
+        issue = normalize_issue(client.get_issue(key, fields="*all", expand="changelog"), key)
 
         if not config.force and existing is not None:
             existing_issue = read_json(existing)
@@ -514,42 +643,244 @@ def sync_project(
                 skipped += 1
                 continue
 
-        component = component_slug(issue, config.component_field)
-        dest = components_dir / component / key
-        old_dest = existing.parent if existing is not None else None
-        shadow = None
-        if old_dest is not None:
-            shadow_path = old_dest / "shadow.json"
-            if shadow_path.exists():
-                shadow = read_json(shadow_path)
-
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True)
-        write_json(dest / "issue.json", issue)
-        write_json(dest / "comments.json", fetch_issue_comments(client, key))
-        write_json(dest / "attachments.json", issue_attachments(issue))
-        write_json(dest / "sync.json", {"key": key, "component": component, "syncedAt": utc_now()})
-        if shadow is not None:
-            write_json(dest / "shadow.json", shadow)
-
-        if old_dest is not None and old_dest != dest and old_dest.exists():
-            shutil.rmtree(old_dest)
+        write_synced_issue(components_dir, client, key, issue, config.component_field, existing)
         changed += 1
 
     if progress:
-        progress("[4/6] Backfilling parents excluded by the history cutoff...")
+        progress("[4/7] Checking for issues deleted in Jira...")
+    fresh_keys = {
+        key for work_item in work_items if isinstance(key := work_item.get("key"), str) and ISSUE_KEY_PATTERN.fullmatch(key)
+    }
+    deletable, shadow_protected = detect_deleted_issues(jira_dir, config.project, client, fresh_keys)
+    removed = remove_deleted_issues(jira_dir, deletable)
+    if progress and removed:
+        progress(f"[4/7] Removed {len(removed)} item(s) deleted in Jira: {', '.join(removed)}")
+    if progress and shadow_protected:
+        progress(
+            f"[4/7] {len(shadow_protected)} item(s) deleted in Jira were kept locally "
+            f"because of unpushed changes: {', '.join(shadow_protected)}"
+        )
+
+    if progress:
+        progress("[5/7] Backfilling parents excluded by the history cutoff...")
     backfilled = backfill_missing_parents(jira_dir, config.project, client, config.component_field, progress=progress)
 
     if progress:
-        progress("[5/6] Building manifest...")
+        progress("[6/7] Building manifest...")
     build_manifest(jira_dir, config.component_field)
+    board_count = _refresh_boards(jira_dir, config.project, config.component_field, client, progress)
     if progress:
-        progress("[6/6] Done.")
+        progress("[7/7] Done.")
     return SyncResult(
         work_item_count=len(work_items),
         changed_count=changed,
         skipped_count=skipped,
         version_count=version_count,
         backfilled_parent_count=backfilled,
+        deleted_keys=tuple(removed),
+        shadow_protected_deleted_keys=tuple(shadow_protected),
+        assignee_count=assignee_count,
+        component_count=component_count,
+        board_count=board_count,
     )
+
+
+def _refresh_assignees(jira_dir: Path, project: str, client: Any, progress: Progress | None) -> int | None:
+    from .metadata import refresh_assignees_api
+
+    try:
+        cache = refresh_assignees_api(jira_dir, project, client)
+    except Exception as exc:  # noqa: BLE001 -- best-effort, see sync_project
+        if progress:
+            progress(f"assignee refresh skipped: {exc}")
+        return None
+    if cache.get("source") == "role-api-fallback" and progress:
+        progress(
+            "warning: Jira's internal Access-page API was unavailable -- assignees fell back to the "
+            "classic role-based API, which can include people who no longer have project access"
+        )
+    return len(cache.get("assignees", []))
+
+
+def _refresh_components(
+    jira_dir: Path, project: str, component_field: str, client: Any, progress: Progress | None
+) -> int | None:
+    from .metadata import refresh_component_field_options_api, refresh_components_api
+
+    try:
+        if component_field and component_field != "components":
+            cache = refresh_component_field_options_api(jira_dir, project, component_field, client)
+            return len(cache.get("options", []))
+        cache = refresh_components_api(jira_dir, project, client)
+        return len(cache.get("components", []))
+    except Exception as exc:  # noqa: BLE001 -- best-effort, see sync_project
+        if progress:
+            progress(f"component refresh skipped: {exc}")
+        return None
+
+
+def _refresh_boards(
+    jira_dir: Path, project: str, component_field: str, client: Any, progress: Progress | None
+) -> int | None:
+    from .metadata import refresh_boards_api
+
+    try:
+        cache = refresh_boards_api(jira_dir, project, client, component_field or "components")
+    except Exception as exc:  # noqa: BLE001 -- best-effort, see sync_project
+        if progress:
+            progress(f"board refresh skipped: {exc}")
+        return None
+    return len(cache.get("boards", []))
+
+
+# ---------------------------------------------------------------------------
+# Background "quick" sync (jira-wb serve --watch) and the cross-process lock
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QuickSyncProject:
+    project: str
+    component_field: str = "components"
+    history_months: int | None = None
+
+
+@dataclass(frozen=True)
+class QuickSyncResult:
+    changed_keys: tuple[str, ...] = ()
+    board_projects: tuple[str, ...] = ()
+
+
+def build_changed_since_jql(projects: list[QuickSyncProject], since_minutes: int) -> str:
+    """One query across every project: what changed in the last N minutes,
+    each project still restricted by its own history cutoff (the same
+    clause build_index_jql uses), so a quick sync never pulls in an issue a
+    full sync would deliberately leave out."""
+    clauses = []
+    for entry in projects:
+        clause = f"project={entry.project}"
+        if entry.history_months is not None:
+            days = entry.history_months * 30
+            clause += f" AND (statusCategory != Done OR statuscategorychangedate >= -{days}d)"
+        clauses.append(f"({clause})")
+    scope = " OR ".join(clauses)
+    return f"({scope}) AND updated >= -{max(1, int(since_minutes))}m ORDER BY key"
+
+
+def quick_sync(
+    jira_dir: Path,
+    projects: list[QuickSyncProject],
+    client: JiraSyncClient,
+    *,
+    since_minutes: int,
+    progress: Progress | None = None,
+) -> QuickSyncResult:
+    """The cheap 5-minute tick: one JQL request for issues updated since the
+    last check. When nothing changed (the common case) that single request
+    is the whole cost -- no full index, no metadata, no rescan of every
+    issue.json. Changed issues are fetched and written exactly like a full
+    sync (shadow edits preserved), then only their rows are re-indexed and
+    only their projects' boards refreshed.
+
+    Deliberately NOT covered here, left to the periodic full sync: issues
+    deleted in Jira, metadata (versions/assignees/components), and anything
+    that changes without bumping an issue's `updated` timestamp."""
+    if not projects:
+        return QuickSyncResult()
+    by_project = {entry.project: entry for entry in projects}
+    payload = client.enhanced_jql_get_list_of_tickets(
+        build_changed_since_jql(projects, since_minutes), fields=["issuetype", "key", "updated"]
+    )
+    components_dir = jira_dir / "components"
+    components_dir.mkdir(parents=True, exist_ok=True)
+    changed: list[str] = []
+    for work_item in normalize_work_items(payload):
+        key = work_item.get("key")
+        if not isinstance(key, str) or not ISSUE_KEY_PATTERN.fullmatch(key):
+            continue
+        entry = by_project.get(key.rsplit("-", 1)[0])
+        if entry is None:
+            continue
+        existing = find_existing_issue(components_dir, key)
+        index_updated = updated_at(work_item)
+        # The query window overlaps the previous one on purpose (Jira's
+        # relative dates are minute-granular) -- skip what's already current.
+        if existing is not None and index_updated is not None:
+            existing_issue = read_json(existing)
+            if isinstance(existing_issue, dict) and updated_at(existing_issue) == index_updated:
+                continue
+        issue = normalize_issue(client.get_issue(key, fields="*all", expand="changelog"), key)
+        write_synced_issue(components_dir, client, key, issue, entry.component_field, existing)
+        changed.append(key)
+        if progress:
+            progress(f"quick sync: updated {key}")
+
+    if not changed:
+        return QuickSyncResult()
+
+    from . import db as _db
+
+    changed_projects = sorted({key.rsplit("-", 1)[0] for key in changed})
+    for project in changed_projects:
+        keys = [key for key in changed if key.rsplit("-", 1)[0] == project]
+        update_manifest_items(jira_dir, keys)
+        _db.reindex_items(jira_dir, by_project[project].component_field, keys=keys)
+    board_projects = []
+    for project in changed_projects:
+        if _refresh_boards(jira_dir, project, by_project[project].component_field, client, progress) is not None:
+            board_projects.append(project)
+    return QuickSyncResult(changed_keys=tuple(changed), board_projects=tuple(board_projects))
+
+
+def update_manifest_items(jira_dir: Path, keys: list[str]) -> None:
+    """Patches just `keys`' entries in manifest.json instead of rebuilding it
+    from a scan of every issue.json (build_manifest). Falls back to a full
+    build when there's no manifest yet."""
+    manifest_path = jira_dir / "manifest.json"
+    manifest = read_json(manifest_path) if manifest_path.exists() else None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("workItems"), list):
+        build_manifest(jira_dir)
+        return
+    components_dir = jira_dir / "components"
+    wanted = set(keys)
+    items = [item for item in manifest["workItems"] if not (isinstance(item, dict) and item.get("key") in wanted)]
+    for key in keys:
+        existing = find_existing_issue(components_dir, key)
+        if existing is not None:
+            items.append(issue_summary(existing.parent.parent.name, key, existing, jira_dir))
+    # Same order build_manifest produces (issue_path_sort_key: by key).
+    items.sort(key=lambda item: issue_key_sort_key(str(item.get("key") or "")))
+    components = []
+    for component in sorted({item["component"] for item in items if item.get("component")}):
+        work_items = [item["key"] for item in items if item["component"] == component]
+        components.append({"component": component, "count": len(work_items), "workItems": work_items})
+    write_json(
+        manifest_path,
+        {"generatedAt": utc_now(), "workItemCount": len(items), "components": components, "workItems": items},
+    )
+
+
+class SyncLockBusy(Exception):
+    """Another process (or the background syncer) already holds the lock."""
+
+
+@contextmanager
+def sync_lock(jira_dir: Path, *, blocking: bool = True) -> Iterator[None]:
+    """Cross-process lock around anything that writes synced issues, so a
+    manual `jira-wb sync` and `serve --watch`'s background thread never
+    write the same directory at once. Non-blocking mode raises
+    SyncLockBusy instead of waiting (the background syncer just skips a
+    tick)."""
+    import fcntl
+
+    jira_dir.mkdir(parents=True, exist_ok=True)
+    with open(jira_dir / ".sync.lock", "a+") as handle:
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(handle, flags)
+        except BlockingIOError as exc:
+            raise SyncLockBusy(str(jira_dir)) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)

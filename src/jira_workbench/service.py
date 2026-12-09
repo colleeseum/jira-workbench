@@ -7,7 +7,7 @@ from typing import Any
 
 from .shadow import PushResult, push_shadows, set_field
 from .sync import issue_key_sort_key
-from .view import display_name, load_manifest_items
+from .view import display_name, is_archived_version, load_manifest_items
 from .metadata import (
     JiraApiConfig,
     MetadataError,
@@ -151,6 +151,14 @@ def meta_component_field_options_output(
     return format_component_field_option_cache(cache)
 
 
+def _raise_if_read_only(jira_dir: Path, project: object | None) -> None:
+    """Every Jira-mutating metadata workflow refuses a read-only project,
+    whichever front end calls it (the CLI also checks before calling; the
+    web routes relied on this layer and previously had no check at all)."""
+    if project is not None and is_project_read_only(jira_dir, str(project)):
+        raise MetadataError(f"cannot modify metadata: project {project} is read-only")
+
+
 def add_meta_version(
     jira_dir: Path,
     name: str,
@@ -159,6 +167,7 @@ def add_meta_version(
     jira_email: object | None,
     jira_api_token: object | None,
 ) -> str:
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = add_version_api(jira_dir, api_project, name, client)
     return f"created version {name}\nrefreshed {len(cache.get('versions', []))} versions\n"
@@ -172,6 +181,7 @@ def add_meta_component(
     jira_email: object | None,
     jira_api_token: object | None,
 ) -> str:
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = add_component_api(jira_dir, api_project, name, client)
     return f"created component {name}\nrefreshed {len(cache.get('components', []))} components\n"
@@ -189,6 +199,7 @@ def add_meta_component_field_option(
 ) -> str:
     if component_field is None:
         raise MetadataError("component_field is required to add custom component field options")
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = add_component_field_option_api(
         jira_dir,
@@ -210,6 +221,7 @@ def rename_meta_version(
     jira_email: object | None,
     jira_api_token: object | None,
 ) -> str:
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = rename_version_api(jira_dir, api_project, identifier, new_name, client)
     return f"renamed version {identifier} to {new_name}\nrefreshed {len(cache.get('versions', []))} versions\n"
@@ -224,6 +236,7 @@ def release_meta_version(
     jira_email: object | None,
     jira_api_token: object | None,
 ) -> str:
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = release_version_api(jira_dir, api_project, identifier, client, release_date=release_date)
     return f"{getattr(cache, 'message', f'released version {identifier}')}\nrefreshed {len(cache.get('versions', []))} versions\n"
@@ -237,6 +250,7 @@ def archive_meta_version(
     jira_email: object | None,
     jira_api_token: object | None,
 ) -> str:
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = archive_version_api(jira_dir, api_project, identifier, client)
     return f"{getattr(cache, 'message', f'archived version {identifier}')}\nrefreshed {len(cache.get('versions', []))} versions\n"
@@ -251,6 +265,7 @@ def delete_meta_version(
     jira_email: object | None,
     jira_api_token: object | None,
 ) -> str:
+    _raise_if_read_only(jira_dir, project)
     api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
     cache = delete_version_api(
         jira_dir,
@@ -359,7 +374,7 @@ def version_filter_text(version: dict[str, object]) -> str:
             version_name(version),
             str(version.get("id") or ""),
             "released" if version.get("released") else "unreleased",
-            "archived" if version.get("archived") else "",
+            "archived" if is_archived_version(version) else "",
         ]
     )
 
@@ -408,7 +423,14 @@ def bulk_edit_label(
     separately so a caller can tell the user what was left untouched.
     """
     items: list[dict[str, Any]] = load_manifest_items(jira_dir, str(component_field) if component_field else None)
-    affected = [item for item in items if label in (item.get("labels") or [])]
+    # Scoped to `project`, matching the project-scoped Labels page this is
+    # driven from: the same label text in another project is a different
+    # set of issues the user never saw or confirmed.
+    affected = [
+        item
+        for item in items
+        if label in (item.get("labels") or []) and (project is None or item.get("project") == str(project))
+    ]
     skipped = [item for item in affected if is_project_read_only(jira_dir, item.get("project"))]
     affected = [item for item in affected if item not in skipped]
     skipped_keys = tuple(sorted((display_name(item.get("key")) for item in skipped), key=issue_key_sort_key))
