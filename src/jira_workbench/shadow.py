@@ -183,6 +183,8 @@ def raise_if_project_read_only(jira_dir: Path, key: str) -> None:
 
 
 def set_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any]:
+    if is_draft_key(key):
+        return set_draft_field(jira_dir, key, field, value)
     raise_if_project_read_only(jira_dir, key)
     shadow = ensure_shadow(jira_dir, key)
     fields = shadow.setdefault("fields", {})
@@ -195,6 +197,8 @@ def set_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any
 
 
 def unset_field(jira_dir: Path, key: str, field: str) -> dict[str, Any]:
+    if is_draft_key(key):
+        return unset_draft_field(jira_dir, key, field)
     raise_if_project_read_only(jira_dir, key)
     shadow = ensure_shadow(jira_dir, key)
     fields = shadow.setdefault("fields", {})
@@ -318,6 +322,8 @@ def set_status_change(
 
 
 def commit_shadow(jira_dir: Path, key: str) -> dict[str, Any]:
+    if is_draft_key(key):
+        return commit_draft(jira_dir, key)
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
         raise ShadowError(f"work item {key} has no local shadow changes")
@@ -354,7 +360,7 @@ def shadow_status(jira_dir: Path) -> list[dict[str, Any]]:
                 "baseUpdated": shadow.get("baseUpdated"),
             }
         )
-    return rows
+    return rows + draft_status_rows(jira_dir)
 
 
 def field_value(issue: dict[str, Any], field: str) -> Any:
@@ -370,6 +376,8 @@ def field_value(issue: dict[str, Any], field: str) -> Any:
 
 
 def render_diff(jira_dir: Path, key: str) -> str:
+    if is_draft_key(key):
+        return render_draft(jira_dir, key)
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
         return f"{key}: no local shadow changes"
@@ -1010,3 +1018,257 @@ def push_shadows(
             skipped += 1
         results[key] = result
     return PushResult(pushed=pushed, skipped=skipped, blocked=blocked, failed=failed, errors=tuple(errors))
+
+
+DRAFT_PREFIX = "DRAFT-"
+
+
+
+DRAFT_FIELDS = {
+    "type",
+    "summary",
+    "description",
+    "component",
+    "priority",
+    "parent",
+    "fixVersion",
+    "labels",
+    "assignee",
+}
+
+
+
+_DRAFT_REQUIRED = ("type", "summary")
+
+
+
+DRAFT_FIELD_ORDER = ("type", "summary", "parent", "component", "priority", "fixVersion", "labels", "assignee", "description")
+
+
+
+def is_draft_key(key: str) -> bool:
+    return key.upper().startswith(DRAFT_PREFIX) and key[len(DRAFT_PREFIX):].isdigit()
+
+
+
+def drafts_dir(jira_dir: Path) -> Path:
+    return jira_dir / "drafts"
+
+
+
+def draft_path(jira_dir: Path, key: str) -> Path:
+    return drafts_dir(jira_dir) / f"{key.upper()}.json"
+
+
+
+def _next_draft_key(jira_dir: Path) -> str:
+    counter_path = drafts_dir(jira_dir) / "_next.json"
+    counter = read_json(counter_path) if counter_path.exists() else {}
+    stored = counter.get("next") if isinstance(counter, dict) else None
+    existing = [int(key[len(DRAFT_PREFIX):]) for key in all_draft_keys(jira_dir)]
+    number = max([stored if isinstance(stored, int) else 1, *(n + 1 for n in existing)])
+    write_json(counter_path, {"next": number + 1})
+    return f"{DRAFT_PREFIX}{number}"
+
+
+
+def all_draft_keys(jira_dir: Path) -> list[str]:
+    directory = drafts_dir(jira_dir)
+    if not directory.exists():
+        return []
+    return sorted(
+        (path.stem for path in directory.glob(f"{DRAFT_PREFIX}*.json") if is_draft_key(path.stem)),
+        key=issue_key_sort_key,
+    )
+
+
+
+def load_draft(jira_dir: Path, key: str) -> dict[str, Any] | None:
+    path = draft_path(jira_dir, key)
+    if not path.exists():
+        return None
+    value = read_json(path)
+    if not isinstance(value, dict):
+        raise ShadowError(f"draft file for {key} is not a JSON object")
+    return value
+
+
+
+def require_draft(jira_dir: Path, key: str) -> dict[str, Any]:
+    draft = load_draft(jira_dir, key)
+    if draft is None:
+        raise ShadowError(f"draft {key} does not exist")
+    return draft
+
+
+
+def save_draft(jira_dir: Path, draft: dict[str, Any]) -> None:
+    draft["updatedAt"] = now()
+    write_json(draft_path(jira_dir, str(draft["key"])), draft)
+
+
+
+def _clean_draft_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    unknown = sorted(set(fields) - DRAFT_FIELDS)
+    if unknown:
+        raise ShadowError(
+            f"draft fields not supported: {', '.join(unknown)}. Supported: {', '.join(sorted(DRAFT_FIELDS))}"
+        )
+    cleaned: dict[str, Any] = {}
+    for field, value in fields.items():
+        if value is None or value == "" or value == []:
+            continue
+        if field == "labels":
+            if isinstance(value, str):
+                value = [part.strip() for part in value.split(",") if part.strip()]
+            if not isinstance(value, list):
+                raise ShadowError("draft labels must be a list or a comma-separated string")
+            value = [str(item) for item in value]
+        elif field == "parent" and isinstance(value, dict):
+            value = value.get("key")
+        if field != "labels":
+            value = str(value).strip()
+            if not value:
+                continue
+            if field == "parent" and is_draft_key(value):
+                value = value.upper()
+        cleaned[field] = value
+    return cleaned
+
+
+
+def create_draft(
+    jira_dir: Path,
+    *,
+    project: str,
+    fields: dict[str, Any],
+    component_field: str = "components",
+) -> dict[str, Any]:
+    project = project.strip().upper()
+    if not project:
+        raise ShadowError("a draft needs a project")
+    if is_project_read_only(jira_dir, project):
+        raise ShadowError(f"cannot draft an issue: project {project} is read-only")
+    cleaned = _clean_draft_fields(fields)
+    missing = [field for field in _DRAFT_REQUIRED if field not in cleaned]
+    if missing:
+        raise ShadowError(f"a draft needs {' and '.join(missing)}")
+    parent = cleaned.get("parent")
+    if isinstance(parent, str) and is_draft_key(parent) and load_draft(jira_dir, parent) is None:
+        raise ShadowError(f"parent {parent} is not an existing draft")
+    drafts_dir(jira_dir).mkdir(parents=True, exist_ok=True)
+    draft = {
+        "key": _next_draft_key(jira_dir),
+        "project": project,
+        "componentField": component_field,
+        "state": "working",
+        "fields": cleaned,
+        "createdAt": now(),
+        "updatedAt": now(),
+    }
+    save_draft(jira_dir, draft)
+    return draft
+
+
+
+def set_draft_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any]:
+    draft = require_draft(jira_dir, key)
+    cleaned = _clean_draft_fields({field: value})
+    fields = draft.setdefault("fields", {})
+    if field in cleaned:
+        if field == "parent" and cleaned[field] == str(draft["key"]):
+            raise ShadowError(f"{key} cannot be its own parent")
+        fields[field] = cleaned[field]
+    elif field in _DRAFT_REQUIRED:
+        raise ShadowError(f"{key}: {field} cannot be empty")
+    else:
+        fields.pop(field, None)
+    draft["state"] = "working"
+    save_draft(jira_dir, draft)
+    return draft
+
+
+
+def unset_draft_field(jira_dir: Path, key: str, field: str) -> dict[str, Any]:
+    if field in _DRAFT_REQUIRED:
+        raise ShadowError(f"{key}: {field} is required on a draft and cannot be unset")
+    draft = require_draft(jira_dir, key)
+    draft.setdefault("fields", {}).pop(field, None)
+    draft["state"] = "working"
+    save_draft(jira_dir, draft)
+    return draft
+
+
+
+def commit_draft(jira_dir: Path, key: str) -> dict[str, Any]:
+    draft = require_draft(jira_dir, key)
+    draft["state"] = "committed"
+    draft["committedAt"] = now()
+    save_draft(jira_dir, draft)
+    return draft
+
+
+
+def discard_draft(jira_dir: Path, key: str) -> None:
+    """Delete a draft. Refused while another draft still names it as parent,
+    so discarding can't orphan a child that would then push with a dangling
+    DRAFT-n parent."""
+    require_draft(jira_dir, key)
+    children = [
+        child for child in all_draft_keys(jira_dir) if _draft_parent(load_draft(jira_dir, child)) == key.upper()
+    ]
+    if children:
+        raise ShadowError(f"{key} is the parent of draft(s) {', '.join(children)}; change or discard them first")
+    draft_path(jira_dir, key).unlink()
+
+
+
+def _draft_parent(draft: dict[str, Any] | None) -> str | None:
+    fields = draft.get("fields") if isinstance(draft, dict) else None
+    parent = fields.get("parent") if isinstance(fields, dict) else None
+    return parent if isinstance(parent, str) and parent else None
+
+
+
+def draft_status_rows(jira_dir: Path) -> list[dict[str, Any]]:
+    rows = []
+    for key in all_draft_keys(jira_dir):
+        draft = load_draft(jira_dir, key)
+        if draft is None:
+            continue
+        fields = draft.get("fields") if isinstance(draft.get("fields"), dict) else {}
+        rows.append(
+            {
+                "key": key,
+                "state": draft.get("state", "working"),
+                "fields": len(fields),
+                "comments": 0,
+                "baseUpdated": None,
+                "draft": True,
+                "project": draft.get("project"),
+                "type": fields.get("type"),
+                "summary": fields.get("summary"),
+                "parent": fields.get("parent"),
+            }
+        )
+    return rows
+
+
+
+def render_draft(jira_dir: Path, key: str) -> str:
+    draft = require_draft(jira_dir, key)
+    fields = draft.get("fields") if isinstance(draft.get("fields"), dict) else {}
+    lines = [f"{draft['key']} (new {draft.get('project')} issue, {draft.get('state', 'working')})"]
+    for field in DRAFT_FIELD_ORDER:
+        if field not in fields:
+            continue
+        value = fields[field]
+        if field == "labels":
+            value = ", ".join(value)
+        if field == "description":
+            lines.append("+ description:")
+            lines.extend(f"+   {line}" for line in str(value).splitlines())
+        else:
+            lines.append(f"+ {field}: {value}")
+    return "\n".join(lines)
+

@@ -947,3 +947,98 @@ def test_push_resolves_assignee_in_the_issues_project(tmp_path: Path) -> None:
 
     assert result.pushed == 1
     assert client.update_calls == [('SAT-1', {'assignee': {'accountId': 'target-id'}}, False)]
+
+
+from jira_workbench.shadow import all_draft_keys, create_draft, discard_draft, load_draft  # noqa: E402
+
+def draft(jira_dir: Path, **fields: Any) -> str:
+    return str(create_draft(jira_dir, project="SAT", fields=fields, component_field="customfield_10071")["key"])
+
+
+
+def test_create_draft_numbers_keys_and_never_reuses_a_discarded_one(tmp_path: Path) -> None:
+    first = draft(tmp_path, type="Epic", summary="One")
+    second = draft(tmp_path, type="Epic", summary="Two")
+    discard_draft(tmp_path, second)
+    third = draft(tmp_path, type="Epic", summary="Three")
+
+    assert (first, second, third) == ("DRAFT-1", "DRAFT-2", "DRAFT-3")
+    assert all_draft_keys(tmp_path) == ["DRAFT-1", "DRAFT-3"]
+
+
+
+def test_create_draft_drops_empty_values_and_splits_labels(tmp_path: Path) -> None:
+    key = draft(tmp_path, type="Story", summary=" Trimmed ", description="", labels="a, b,", parent=None)
+
+    stored = load_draft(tmp_path, key)
+    assert stored is not None
+    assert stored["fields"] == {"type": "Story", "summary": "Trimmed", "labels": ["a", "b"]}
+    assert stored["project"] == "SAT"
+    assert stored["componentField"] == "customfield_10071"
+
+
+
+def test_create_draft_requires_type_and_summary(tmp_path: Path) -> None:
+    with pytest.raises(ShadowError, match="needs type and summary"):
+        draft(tmp_path, description="no type, no summary")
+
+
+
+def test_create_draft_rejects_unknown_fields_and_missing_draft_parent(tmp_path: Path) -> None:
+    with pytest.raises(ShadowError, match="not supported: storypoints"):
+        draft(tmp_path, type="Story", summary="x", storypoints="3")
+    with pytest.raises(ShadowError, match="DRAFT-7 is not an existing draft"):
+        draft(tmp_path, type="Story", summary="x", parent="DRAFT-7")
+
+
+
+def test_create_draft_blocked_for_a_read_only_project(tmp_path: Path) -> None:
+    write_project_registry(tmp_path, (ProjectSettings(key="SAT", read_only=True),))
+    with pytest.raises(ShadowError, match="project SAT is read-only"):
+        draft(tmp_path, type="Story", summary="x")
+
+
+
+def test_set_and_unset_field_route_draft_keys_to_the_draft(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Epic")
+    story = draft(tmp_path, type="Story", summary="Story", priority="High")
+
+    set_field(tmp_path, story, "parent", epic.lower())
+    set_field(tmp_path, story, "summary", "Renamed story")
+    unset_field(tmp_path, story, "priority")
+
+    fields = load_draft(tmp_path, story)["fields"]  # type: ignore[index]
+    assert fields == {"type": "Story", "summary": "Renamed story", "parent": "DRAFT-1"}
+    with pytest.raises(ShadowError, match="summary is required"):
+        unset_field(tmp_path, story, "summary")
+    with pytest.raises(ShadowError, match="cannot be its own parent"):
+        set_field(tmp_path, story, "parent", story)
+
+
+
+def test_status_diff_and_commit_include_drafts(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Migrate sandboxes", description="line one\nline two")
+    story = draft(tmp_path, type="Story", summary="Pilot", parent=epic)
+    commit_shadow(tmp_path, story)
+
+    rows = {row["key"]: row for row in shadow_status(tmp_path)}
+    assert rows[epic]["state"] == "working"
+    assert (rows[story]["draft"], rows[story]["state"], rows[story]["parent"]) == (True, "committed", "DRAFT-1")
+    assert render_diff(tmp_path, epic).splitlines() == [
+        "DRAFT-1 (new SAT issue, working)",
+        "+ type: Epic",
+        "+ summary: Migrate sandboxes",
+        "+ description:",
+        "+   line one",
+        "+   line two",
+    ]
+
+
+
+def test_discard_refuses_a_draft_that_is_still_another_drafts_parent(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Epic")
+    draft(tmp_path, type="Story", summary="Story", parent=epic)
+
+    with pytest.raises(ShadowError, match="parent of draft\\(s\\) DRAFT-2"):
+        discard_draft(tmp_path, epic)
+

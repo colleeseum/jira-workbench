@@ -22,7 +22,7 @@ from .metadata import (
     normalize_versions,
     version_name,
 )
-from .shadow import load_shadow, render_diff
+from .shadow import is_draft_key, load_shadow, render_diff, render_draft
 from .sync import (
     FALLBACK_DONE_STATUS_NAMES,
     ComponentFields,
@@ -2617,6 +2617,11 @@ def detailed_shadow_report_lines(jira_dir: Path, keys: list[str]) -> list[str]:
         "",
     ]
     for key in keys:
+        if is_draft_key(key):
+            # A draft has no remote issue to compare against: every field is new.
+            lines.extend(render_draft(jira_dir, key).splitlines())
+            lines.append("")
+            continue
         shadow = load_shadow(jira_dir, key)
         if shadow is None:
             continue
