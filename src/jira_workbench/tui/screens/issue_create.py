@@ -412,7 +412,7 @@ class IssueCreateScreen(Screen[str | None]):
             return None
         if value == self._default_reporter and self._default_reporter_account_id:
             return {"accountId": self._default_reporter_account_id}
-        return user_payload(self._jira_dir, value)
+        return user_payload(self._jira_dir, value, project=self._project)
 
     @work
     async def action_create(self) -> None:
@@ -437,7 +437,7 @@ class IssueCreateScreen(Screen[str | None]):
 
         try:
             assignee_value = self.values["assignee"].strip()
-            assignee = user_payload(self._jira_dir, assignee_value) if assignee_value else None
+            assignee = user_payload(self._jira_dir, assignee_value, project=self._project) if assignee_value else None
             fields = build_create_fields(
                 project=self._project,
                 issue_type=self.selected_type,
@@ -459,7 +459,13 @@ class IssueCreateScreen(Screen[str | None]):
             return
 
         try:
-            refresh_local_issue_after_push(self._jira_dir, key, self._client, self._component_field)
+            refresh_local_issue_after_push(
+                self._jira_dir,
+                key,
+                self._client,
+                self._component_field,
+                index_component_fields=self.app.index_component_fields,
+            )
         except ShadowError as exc:
             self.notify(f"created {key}, but local refresh failed: {exc}", severity="warning")
 

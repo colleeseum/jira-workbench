@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from jira_workbench.db import (
+    delete_source,
     MIGRATIONS,
     backup,
     connect,
@@ -97,6 +98,29 @@ def test_connect_recovers_from_a_corrupt_database_file(tmp_path: Path) -> None:
     assert len(corrupt_copies) == 1
 
 
+def test_connect_does_not_treat_a_locked_database_as_corrupt(tmp_path: Path) -> None:
+    # Regression (#53 review): any sqlite3.DatabaseError, including
+    # "database is locked" while another process held a lock, moved a
+    # healthy index.db aside as corrupt.
+    import pytest
+
+    path = db_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    holder = sqlite3.connect(path, isolation_level=None)
+    try:
+        holder.execute("PRAGMA journal_mode=DELETE")
+        holder.execute("CREATE TABLE t (x)")
+        holder.execute("BEGIN EXCLUSIVE")
+
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            connect(tmp_path, timeout=0.05)
+    finally:
+        holder.close()
+
+    assert list(tmp_path.glob("index.db.corrupt-*")) == []
+    assert path.exists()
+
+
 def test_reindex_items_populates_items_from_disk(tmp_path: Path) -> None:
     _write_issue(tmp_path, "SAT-1", "helm-chart", assignee={"displayName": "Serge Colle"})
     _write_issue(tmp_path, "SAT-2", "helm-chart")
@@ -109,6 +133,24 @@ def test_reindex_items_populates_items_from_disk(tmp_path: Path) -> None:
     assert items["SAT-1"]["assignee"] == "Serge Colle"
     assert items["SAT-1"]["component"] == "helm-chart"
     assert items["SAT-1"]["status"] == "To Do"
+
+
+def test_reindex_items_resolves_the_component_field_per_project(tmp_path: Path) -> None:
+    # Each issue carries a value in both projects' component fields: SAT's lives in
+    # customfield_10071, PLAT's in the native components field.
+    for key in ("SAT-1", "PLAT-1"):
+        _write_issue(
+            tmp_path,
+            key,
+            "folder",
+            components=[{"name": f"{key} native"}],
+            customfield_10071={"value": f"{key} custom"},
+        )
+
+    reindex_items(tmp_path, {"SAT": "customfield_10071", "PLAT": None})
+
+    components = {item["key"]: item["component"] for item in list_items(tmp_path)}
+    assert components == {"SAT-1": "SAT-1 custom", "PLAT-1": "PLAT-1 native"}
 
 
 def test_reindex_items_preserves_id_for_an_unchanged_row_across_repeated_runs(tmp_path: Path) -> None:
@@ -319,6 +361,31 @@ def test_recompute_board_membership_all_sources_covers_jira_and_freshdesk(tmp_pa
     assert jira_items["SAT-1"]["boards"] == []
 
 
+def test_project_less_jira_board_matches_other_projects_jira_items_but_not_freshdesk(tmp_path: Path) -> None:
+    # Regression (#52 review): a board discovered through SAT whose saved
+    # filter has no project clause spans projects (company-managed boards
+    # can), so it matches an ABC issue -- but Jira boards never match
+    # another source's items, even when the labels match.
+    from jira_workbench.db import recompute_board_membership_all_sources
+
+    _write_issue(tmp_path, "ABC-1", "helm-chart", labels=["vip"])
+    _write_issue(tmp_path, "SAT-1", "helm-chart", labels=["other"])
+    _write_boards_cache(tmp_path, [{"id": 1, "name": "VIP board", "predicate": {"op": "eq", "field": "labels", "value": "vip"}}])
+    reindex_items(tmp_path, "customfield_10071")
+    ensure_source(tmp_path, "freshdesk", "freshdesk", "Freshdesk (acme)")
+    _write_ticket(tmp_path, 1, tags=["vip"])
+    reindex_freshdesk_items(tmp_path, source_slug="freshdesk")
+
+    recompute_board_membership_all_sources(tmp_path)
+
+    jira_items = {item["key"]: item for item in list_items(tmp_path)}
+    freshdesk_items = {item["key"]: item for item in list_items(tmp_path, source_slug="freshdesk")}
+    assert jira_items["ABC-1"]["boards"] == ["VIP board"]
+    assert jira_items["SAT-1"]["boards"] == []
+    assert freshdesk_items["FD-1"]["labels"] == ["vip"]
+    assert freshdesk_items["FD-1"]["boards"] == []
+
+
 def test_recompute_board_membership_picks_up_a_boards_cache_change_without_a_reindex(tmp_path: Path) -> None:
     # This is the whole point: board data (boards.json/board_settings.json)
     # can change independently of a resync -- recompute_board_membership
@@ -448,6 +515,38 @@ def test_field_counts_scopes_by_board(tmp_path: Path) -> None:
     assert dict(field_counts(tmp_path, "component", board="Helm board")) == {"helm-chart": 1}
 
 
+def test_field_counts_counts_a_shadowed_item_under_its_effective_value(tmp_path: Path) -> None:
+    # The stored row holds the un-shadowed status; the option list built from these counts must
+    # still offer a status that exists only in a local shadow, or it can never be filtered on.
+    from jira_workbench.shadow import set_field
+
+    _write_issue(tmp_path, "SAT-1", "helm-chart")
+    _write_issue(tmp_path, "SAT-2", "helm-chart")
+    set_field(tmp_path, "SAT-1", "status", "Blocked")
+    reindex_items(tmp_path)
+
+    assert dict(field_counts(tmp_path, "status")) == {"Blocked": 1, "To Do": 1}
+    assert dict(field_counts(tmp_path, "status", projects=["SAT"])) == {"Blocked": 1, "To Do": 1}
+
+
+def test_field_counts_uses_a_shadowed_items_effective_component_and_board(tmp_path: Path) -> None:
+    from jira_workbench.shadow import set_field
+
+    _write_issue(tmp_path, "SAT-1", "helm-chart", customfield_10071={"value": "helm-chart"})
+    _write_issue(tmp_path, "SAT-2", "other", customfield_10071={"value": "other"})
+    _write_boards_cache(
+        tmp_path,
+        [{"id": 1, "name": "Helm board", "predicate": {"op": "eq", "field": "component", "value": "helm-chart"}}],
+    )
+    set_field(tmp_path, "SAT-2", "customfield_10071", {"value": "helm-chart"})
+    reindex_items(tmp_path, "customfield_10071")
+
+    assert dict(field_counts(tmp_path, "component", component_field="customfield_10071")) == {"helm-chart": 2}
+    assert dict(
+        field_counts(tmp_path, "component", board="Helm board", component_field="customfield_10071")
+    ) == {"helm-chart": 2}
+
+
 def test_field_counts_rejects_a_column_outside_the_allow_list(tmp_path: Path) -> None:
     try:
         field_counts(tmp_path, "extra")
@@ -501,6 +600,20 @@ def test_ensure_source_is_idempotent_and_preserves_id(tmp_path: Path) -> None:
     finally:
         conn.close()
     assert row["display_name"] == "Freshdesk (acme), renamed"
+
+
+def test_delete_source_removes_a_source_but_never_the_default_jira_one(tmp_path: Path) -> None:
+    ensure_source(tmp_path, "freshdesk", "freshdesk", "Freshdesk (acme)")
+
+    delete_source(tmp_path, "freshdesk")
+    delete_source(tmp_path, "jira")
+
+    conn = connect(tmp_path)
+    try:
+        slugs = {row["slug"] for row in conn.execute("SELECT slug FROM sources")}
+    finally:
+        conn.close()
+    assert slugs == {"jira"}
 
 
 def test_reindex_freshdesk_items_populates_items_from_disk(tmp_path: Path) -> None:
@@ -568,3 +681,17 @@ def test_reindex_freshdesk_items_does_not_touch_the_jira_source(tmp_path: Path) 
 
     assert {item["key"] for item in list_items(tmp_path)} == {"SAT-1"}
     assert {item["key"] for item in list_items(tmp_path, source_slug="freshdesk")} == {"FD-1"}
+
+
+def test_assigned_filter_narrows_rows_but_keeps_shadow_candidates(tmp_path: Path) -> None:
+    _write_issue(tmp_path, 'SAT-1', 'example', assignee={'displayName': 'Member'})
+    _write_issue(tmp_path, 'SAT-2', 'example', assignee=None)
+    _write_issue(tmp_path, 'SAT-3', 'example', assignee=None)
+    _write_issue(tmp_path, 'SAT-4', 'example', assignee={'displayName': '   '})
+    reindex_items(tmp_path)
+    set_item_has_shadow(tmp_path, 'SAT-3', True)
+
+    rows = list_items(tmp_path, field_filters={'assignee': ['(assigned)']})
+    assert {row['key'] for row in rows} == {'SAT-1', 'SAT-3'}
+    rows = list_items(tmp_path, field_filters={'assignee': ['(assigned)', '(none)']})
+    assert {row['key'] for row in rows} == {'SAT-1', 'SAT-2', 'SAT-3', 'SAT-4'}
