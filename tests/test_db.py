@@ -681,3 +681,17 @@ def test_reindex_freshdesk_items_does_not_touch_the_jira_source(tmp_path: Path) 
 
     assert {item["key"] for item in list_items(tmp_path)} == {"SAT-1"}
     assert {item["key"] for item in list_items(tmp_path, source_slug="freshdesk")} == {"FD-1"}
+
+
+def test_assigned_filter_narrows_rows_but_keeps_shadow_candidates(tmp_path: Path) -> None:
+    _write_issue(tmp_path, 'SAT-1', 'example', assignee={'displayName': 'Member'})
+    _write_issue(tmp_path, 'SAT-2', 'example', assignee=None)
+    _write_issue(tmp_path, 'SAT-3', 'example', assignee=None)
+    _write_issue(tmp_path, 'SAT-4', 'example', assignee={'displayName': '   '})
+    reindex_items(tmp_path)
+    set_item_has_shadow(tmp_path, 'SAT-3', True)
+
+    rows = list_items(tmp_path, field_filters={'assignee': ['(assigned)']})
+    assert {row['key'] for row in rows} == {'SAT-1', 'SAT-3'}
+    rows = list_items(tmp_path, field_filters={'assignee': ['(assigned)', '(none)']})
+    assert {row['key'] for row in rows} == {'SAT-1', 'SAT-2', 'SAT-3', 'SAT-4'}

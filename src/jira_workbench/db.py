@@ -784,8 +784,10 @@ def _items_where_clause(
         if not values:
             continue
         if field == "assignee" and any(value.strip().lower() == "(assigned)" for value in values):
-            # "(assigned)" (view.VIRTUAL_ASSIGNED) matches every non-empty
-            # assignee -- no cheap narrowing to do; filter_items decides.
+            # Keep only non-empty assignees unless the union also requests
+            # unassigned rows. list_items always includes shadow candidates.
+            if not any(value.strip().lower() == "(none)" for value in values):
+                conditions.append(f"({column} IS NOT NULL AND TRIM({column}) != '')")
             continue
         placeholders = ", ".join("?" for _ in values)
         conditions.append(f"(LOWER({column}) IN ({placeholders}) OR {column} IS NULL OR {column} = '')")

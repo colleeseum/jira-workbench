@@ -5265,3 +5265,23 @@ async def test_clone_from_index_opens_create_screen_with_the_source_projects_com
         await pilot.pause()
 
     assert [(entry["project"], entry["component_field"]) for entry in opened] == [("PLAT", "components")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('has_assigned', [True, False])
+async def test_filters_picker_keeps_saved_assigned_filter(tmp_path: Path, has_assigned: bool) -> None:
+    _write_assignee_test_item(tmp_path, 'SAT-1', 'Member' if has_assigned else None)
+    build_manifest(tmp_path)
+    app = JiraWorkbenchApp(tmp_path, component_field='components', assignee='(assigned)')
+
+    async with app.run_test() as pilot:
+        await pilot.press('f')
+        screen = app.screen
+        assert isinstance(screen, FiltersScreen)
+        table = screen.query_one(DataTable)
+        table.move_cursor(row=table.get_row_index('assignee'))
+        await pilot.press('enter')
+        await pilot.pause()
+        await pilot.press('escape')
+        await pilot.pause()
+        assert screen.field_filters == {'assignee': ['(assigned)']}
