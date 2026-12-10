@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from .config import ProjectSettings
-from .jql import compile_jql, scope_predicate_to_project
+from .jql import compile_jql
 from .sync import FALLBACK_DONE_STATUS_NAMES, read_json, utc_now, write_json
 
 
@@ -437,22 +438,30 @@ def write_project_registry(jira_dir: Path, projects: tuple[ProjectSettings, ...]
 
 
 def seed_project_registry(jira_dir: Path, projects: tuple[ProjectSettings, ...]) -> None:
-    """Fill in a registry entry for any project config.toml declares that the
-    registry has never recorded at all, so a freshly added `read_only = true`
-    takes effect on the very next command instead of staying "fully permissive"
-    (see load_project_registry) until someone happens to run a full `sync`.
+    """Bring the registry up to date with the current config's read-only
+    declarations on every command, so a freshly added `read_only = true`
+    takes effect immediately -- staging and pushing alike (see shadow.py's
+    push_key) -- instead of staying permissive (see load_project_registry)
+    until someone happens to run a full `sync`.
 
-    Deliberately additive-only: a project already present in the registry --
-    however it got there -- is left untouched, even if this config disagrees
-    (e.g. a `--config` pointed at a file without read_only info). Only
-    write_project_registry's full overwrite, from `sync`, may change or
-    remove an existing entry; this only ever adds ones that were missing."""
+    Fills in an entry for any project the registry has never recorded, and
+    marks an existing entry read-only when the config now declares it so.
+    It never loosens: a project already present in the registry as read-only
+    stays read-only even if this config disagrees (e.g. a `--config` pointed
+    at a file without read_only info). Only write_project_registry's full
+    overwrite, from `sync`, may clear read-only or remove an entry."""
     existing = load_project_registry(jira_dir)
-    missing = {p.key: p for p in projects if p.key not in existing}
-    if not missing:
+    updates = {
+        p.key: {"readOnly": p.read_only, "default": p.default}
+        for p in projects
+        if p.key not in existing or (p.read_only and not existing[p.key]["readOnly"])
+    }
+    for key, entry in updates.items():
+        if key in existing:
+            entry["default"] = existing[key]["default"]
+    if not updates:
         return
-    merged = {**existing, **{key: {"readOnly": p.read_only, "default": p.default} for key, p in missing.items()}}
-    write_json(project_registry_path(jira_dir), {"projects": merged})
+    write_json(project_registry_path(jira_dir), {"projects": {**existing, **updates}})
 
 
 def load_project_registry(jira_dir: Path) -> dict[str, dict[str, bool]]:
@@ -997,11 +1006,21 @@ def fetch_rank_field_id(client: Any) -> str | None:
     return None
 
 
+def rank_custom_field_number(rank_field_id: str) -> int:
+    """issue/rank's rankCustomFieldId is the field's number (10019), not its id
+    ("customfield_10019"): Jira Cloud rejects the id string with 400 "Invalid request
+    payload" (confirmed live). fetch_rank_field_id returns the id, so convert here."""
+    match = re.fullmatch(r"customfield_(\d+)", rank_field_id.strip())
+    if not match:
+        raise MetadataError(f"unexpected Rank field id {rank_field_id!r}; expected customfield_<number>")
+    return int(match.group(1))
+
+
 def rank_issue_before(client: Any, key: str, before_key: str, rank_field_id: str) -> None:
     """PUT rest/agile/1.0/issue/rank -- places `key` immediately before
     `before_key` in Jira's own rank order, the same operation dragging a
     card to a new position in Jira's backlog view performs."""
-    client.update_rank([key], before_key, rank_field_id)
+    client.update_rank([key], before_key, rank_custom_field_number(rank_field_id))
 
 
 def rank_issue_after(client: Any, key: str, after_key: str, rank_field_id: str) -> None:
@@ -1010,7 +1029,7 @@ def rank_issue_after(client: Any, key: str, after_key: str, rank_field_id: str) 
     The library's update_rank only supports rankBeforeIssue."""
     client.put(
         client.get_agile_resource_url("issue/rank"),
-        data={"issues": [key], "rankAfterIssue": after_key, "rankCustomFieldId": rank_field_id},
+        data={"issues": [key], "rankAfterIssue": after_key, "rankCustomFieldId": rank_custom_field_number(rank_field_id)},
     )
 
 
@@ -1048,14 +1067,12 @@ def refresh_boards_api(
             if not jql:
                 reason = "board has no filter JQL"
             else:
+                # Evaluated as saved: a company-managed board's filter may
+                # span several projects, and the project the board was
+                # discovered through imposes no extra constraint. Keeping
+                # Jira boards away from other sources' items (Freshdesk) is
+                # db.recompute_board_membership's job.
                 predicate, reason = compile_jql(jql, component_field_names=component_field_names)
-                if predicate is not None:
-                    # A board only ever shows issues from its own project,
-                    # even when its saved filter doesn't literally say so
-                    # (that's real Jira behavior, not a JQL quirk) -- so an
-                    # unscoped filter is implicitly AND-ed with this board's
-                    # own project rather than matching every project.
-                    predicate = scope_predicate_to_project(predicate, project)
 
         backlog_keys: list[str] | None = None
         try:

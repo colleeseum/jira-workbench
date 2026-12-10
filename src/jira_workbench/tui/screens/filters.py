@@ -9,7 +9,7 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header
 
-from ...view import FILTER_ANY, VIRTUAL_NONE, distinct_field_values
+from ...view import FILTER_ANY, VIRTUAL_ASSIGNED, VIRTUAL_NONE, distinct_field_values
 from ..render import render_pills
 from ..widgets.prompts import MultiOptionPickerScreen, OptionPickerScreen, TextPromptScreen
 from ..widgets.tables import ClickableRowDataTable
@@ -226,6 +226,11 @@ class FiltersScreen(Screen[FiltersResult]):
 
     async def _edit_multi_select(self, spec: FilterField) -> None:
         counts = distinct_field_values(self._items, spec.key, empty_bucket=spec.empty_bucket)
+        if spec.key == "assignee":
+            assigned_count = sum(count for value, count in counts if value != spec.empty_bucket)
+            # Offer even a zero-count sentinel so a saved filter survives
+            # opening the picker when nobody currently has an assignment.
+            counts = [(VIRTUAL_ASSIGNED, assigned_count), *counts]
         label_to_value: dict[str, str] = {}
         options: list[str] = []
         current_values = self.field_filters.get(spec.key, [])
