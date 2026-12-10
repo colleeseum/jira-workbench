@@ -307,11 +307,14 @@ roadmap. It shows:
   Jira "Blocks" links. Blockers that aren't on the board are listed on the row
   but don't move it. Issues caught in a blocking cycle keep their rank order
   and are flagged.
-- A parent → children tree (Epic → Story → Subtask). Every non-epic issue is
-  numbered by its place in that order. A parent that isn't on the board, such
-  as an epic tracked elsewhere, appears dimmed as a group header.
+- One numbered list of non-epic tasks, read from top to bottom in work order.
+  Epic and parent context appears above each task, so tasks from different
+  epics can interleave without moving a task ahead of its blocker. Parents
+  outside the board appear dimmed. Epics provide context rather than numbered work.
 
-Pick the board from the page (it defaults to `[view].board`). Tick **Show
+Pick the board from the page (it defaults to `[view].board`). Boards with the
+same name show their Jira IDs so each remains selectable. Missing rank data or
+unsupported board filters are indicated on the page. Tick **Show
 done** to include finished issues. The rank comes from the cached board data,
 so run `jira-wb meta refresh --boards` to pick up re-ranking done in Jira.
 Blocker links are read at sync time. A cache synced before this feature

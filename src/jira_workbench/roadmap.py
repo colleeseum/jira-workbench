@@ -8,8 +8,7 @@ cache:
    refreshed by `jira-wb meta refresh --boards`);
 2. adjusted so an issue never comes before an open issue that blocks it
    (Jira "Blocks" links, stored as each item's `blockedBy`);
-3. shown as a parent -> children tree (Epic -> Story -> ...), every
-   non-epic issue numbered by its place in that work order.
+3. shown in numbered work order, with Epic/parent context on each row.
 
 Pure functions over already-enriched item dicts (see
 `server.all_items`): no I/O, no Jira calls, read-only.
@@ -21,6 +20,7 @@ import heapq
 from dataclasses import dataclass, field
 from typing import Any
 
+from .jql import evaluate_predicate
 from .view import display_name, is_epic_item, issue_key_sort_key
 
 
@@ -80,6 +80,8 @@ def board_rank_order(items: list[dict[str, Any]], board: dict[str, Any]) -> list
     }
 
     def scope(item: dict[str, Any]) -> str:
+        if isinstance(board.get("backlogKeys"), list):
+            return "backlog" if item.get("key") in order["backlog"] else "active"
         return "backlog" if (item.get("boardStatus") or {}).get(name) == "backlog" else "active"
 
     def sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
@@ -88,56 +90,102 @@ def board_rank_order(items: list[dict[str, Any]], board: dict[str, Any]) -> list
         key = display_name(item.get("key"))
         return (0 if section == "active" else 1, ranks.get(key, len(ranks)), issue_key_sort_key(key))
 
-    members = [item for item in items if item.get("source", "jira") == "jira" and name in (item.get("boards") or [])]
+    def member(item: dict[str, Any]) -> bool:
+        if item.get("source", "jira") != "jira":
+            return False
+        predicate = board.get("predicate")
+        if predicate:
+            return evaluate_predicate(
+                predicate, component=item.get("component") or None,
+                labels=item.get("labels") or [], project=item.get("project"),
+            )
+        if "predicate" in board:
+            # Unsupported board filters can still show explicitly cached members.
+            return item.get("key") in order["active"] or item.get("key") in order["backlog"]
+        return name in (item.get("boards") or [])
+
+    members = [item for item in items if member(item)]
     return sorted(members, key=sort_key)
 
 
 def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str]]:
-    """`ranked` reordered so each issue comes after every open issue in
-    `ranked` that blocks it, otherwise keeping rank order (a stable
-    topological sort, ties broken by rank). Blockers not in `ranked` don't
-    move anything -- they're only reported. Returns the new order and the
-    keys of issues caught in a blocking cycle, which are released in rank
-    order instead."""
+    """Stable dependency order; cyclic components fall back to rank internally.
+
+    Condensing strongly connected components preserves dependencies leading into
+    and out of a cycle and flags every cycle member, including self-links.
+    Iterative traversals avoid recursion limits on large boards.
+    """
     index = {display_name(item.get("key")): position for position, item in enumerate(ranked)}
-    waiting_on: dict[str, set[str]] = {}
+    blockers = {
+        key: {b for b in ranked[position].get("blockedBy") or []
+              if b in index and not is_done(by_key.get(b, ranked[index[b]]))}
+        for key, position in index.items()
+    }
     unblocks: dict[str, list[str]] = {key: [] for key in index}
-    for key, position in index.items():
-        blockers = {
-            blocker
-            for blocker in ranked[position].get("blockedBy") or []
-            if blocker in index and blocker != key and not is_done(by_key.get(blocker, ranked[index[blocker]]))
-        }
-        waiting_on[key] = blockers
-        for blocker in blockers:
-            unblocks[blocker].append(key)
+    for key, dependencies in blockers.items():
+        for dependency in sorted(dependencies, key=index.__getitem__):
+            unblocks[dependency].append(key)
 
-    ready = [index[key] for key, blockers in waiting_on.items() if not blockers]
+    visited: set[str] = set()
+    finished: list[str] = []
+    for start in index:
+        if start in visited:
+            continue
+        visited.add(start)
+        stack = [(start, iter(sorted(blockers[start], key=index.__getitem__)))]
+        while stack:
+            key, neighbors = stack[-1]
+            neighbor = next(neighbors, None)
+            if neighbor is None:
+                finished.append(key)
+                stack.pop()
+            elif neighbor not in visited:
+                visited.add(neighbor)
+                stack.append((neighbor, iter(sorted(blockers[neighbor], key=index.__getitem__))))
+
+    component_for: dict[str, int] = {}
+    components: list[list[str]] = []
+    for start in reversed(finished):
+        if start in component_for:
+            continue
+        component = len(components)
+        members: list[str] = []
+        pending = [start]
+        component_for[start] = component
+        while pending:
+            key = pending.pop()
+            members.append(key)
+            for neighbor in unblocks[key]:
+                if neighbor not in component_for:
+                    component_for[neighbor] = component
+                    pending.append(neighbor)
+        components.append(sorted(members, key=index.__getitem__))
+
+    cycle = {key for members in components for key in members if len(members) > 1 or key in blockers[key]}
+    waiting = [set() for _ in components]
+    dependents = [set() for _ in components]
+    for key, dependencies in blockers.items():
+        owner = component_for[key]
+        for dependency in dependencies:
+            other = component_for[dependency]
+            if owner != other:
+                waiting[owner].add(other)
+                dependents[other].add(owner)
+
+    def priority(component: int) -> tuple[bool, int, int]:
+        first = components[component][0]
+        return first in cycle, index[first], component
+
+    ready = [priority(c) for c, dependencies in enumerate(waiting) if not dependencies]
     heapq.heapify(ready)
-    released: set[str] = set()
     result: list[dict[str, Any]] = []
-    cycle: set[str] = set()
-
-    def release(position: int) -> None:
-        key = display_name(ranked[position].get("key"))
-        released.add(key)
-        result.append(ranked[position])
-        for waiter in unblocks[key]:
-            waiting_on[waiter].discard(key)
-            if not waiting_on[waiter] and waiter not in released:
-                heapq.heappush(ready, index[waiter])
-
-    while len(result) < len(ranked):
-        while ready:
-            position = heapq.heappop(ready)
-            if display_name(ranked[position].get("key")) not in released:
-                release(position)
-        if len(result) < len(ranked):
-            # Everything left is waiting on something: a cycle. Release the
-            # best-ranked remaining issue to break it.
-            position = min(index[key] for key in index if key not in released)
-            cycle.add(display_name(ranked[position].get("key")))
-            release(position)
+    while ready:
+        _, _, component = heapq.heappop(ready)
+        result.extend(ranked[index[key]] for key in components[component])
+        for dependent in dependents[component]:
+            waiting[dependent].remove(component)
+            if not waiting[dependent]:
+                heapq.heappush(ready, priority(dependent))
     return result, cycle
 
 
@@ -213,18 +261,36 @@ def build_roadmap(
         else:
             nodes[parent_key].children.append(node)
 
-    # Order siblings by the earliest work position found beneath each, so
-    # the tree reads top to bottom in (roughly) the order work happens.
-    def first_position(node: RoadmapNode) -> float:
-        positions = [first_position(child) for child in node.children]
-        if node.position is not None:
-            positions.append(node.position)
-        return min(positions, default=float("inf"))
-
-    def sort_tree(siblings: list[RoadmapNode]) -> None:
-        siblings.sort(key=first_position)
-        for sibling in siblings:
-            sort_tree(sibling.children)
-
-    sort_tree(roots)
+    # Parent grouping is context; work order is recovered by ordered_work below.
+    # Compute group positions bottom-up without recursively walking deep parents.
+    first: dict[str, float] = {}
+    pending = [(root, False) for root in roots]
+    while pending:
+        node, expanded = pending.pop()
+        if not expanded:
+            pending.append((node, True))
+            pending.extend((child, False) for child in node.children)
+            continue
+        first[node.key] = min(
+            [float(node.position) if node.position is not None else float("inf"),
+             *(first[child.key] for child in node.children)]
+        )
+        node.children.sort(key=lambda child: first[child.key])
+    roots.sort(key=lambda node: first[node.key])
     return Roadmap(roots=roots, count=position)
+
+
+def ordered_work(roadmap: Roadmap) -> list[tuple[list[RoadmapNode], RoadmapNode]]:
+    """Numbered tasks in strict work order, with their ancestor context.
+
+    Grouping whole subtrees cannot preserve interleaved tasks across epics.
+    Keep ancestors as row context rather than reordering tasks for indentation.
+    """
+    rows = []
+    pending = [([], root) for root in reversed(roadmap.roots)]
+    while pending:
+        parents, node = pending.pop()
+        if node.position is not None:
+            rows.append((parents, node))
+        pending.extend(([*parents, node], child) for child in reversed(node.children))
+    return sorted(rows, key=lambda row: row[1].position or 0)

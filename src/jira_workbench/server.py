@@ -60,7 +60,7 @@ from .metadata import (
     version_name,
     with_board_settings,
 )
-from .roadmap import Roadmap, RoadmapNode, build_roadmap
+from .roadmap import Roadmap, RoadmapNode, build_roadmap, ordered_work
 from .service import (
     LabelBulkEditResult,
     add_meta_component,
@@ -5500,7 +5500,8 @@ ROADMAP_STYLE = """
 <style>
   .roadmap-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .roadmap-tree, .roadmap-tree ul { list-style: none; margin: 0; padding-left: 0; }
-  .roadmap-tree ul { padding-left: 22px; border-left: 1px solid #8884; margin-left: 9px; }
+  .roadmap-parents { padding: 8px 0 0 3.2em; font-size: .8em; opacity: .7; }
+  .roadmap-tree > li { border-bottom: 1px solid #8882; }
   .roadmap-row { display: flex; gap: 8px; align-items: center; padding: 3px 0; flex-wrap: wrap; }
   .roadmap-pos { min-width: 2.2em; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .roadmap-context .roadmap-summary, .roadmap-done .roadmap-summary { opacity: .55; }
@@ -5514,7 +5515,7 @@ ROADMAP_STYLE = """
 """
 
 
-def _roadmap_node_html(node: RoadmapNode) -> str:
+def _roadmap_node_html(node: RoadmapNode, parents: list[RoadmapNode] | None = None) -> str:
     item = node.item
     key = node.key
     classes = ["roadmap-row"]
@@ -5556,23 +5557,36 @@ def _roadmap_node_html(node: RoadmapNode) -> str:
         f"{context_note if node.context else ''}"
         "</div>"
     )
-    children = "".join(_roadmap_node_html(child) for child in node.children)
-    return f"<li>{row}{f'<ul>{children}</ul>' if children else ''}</li>"
+    context = ""
+    if parents:
+        context = '<div class="roadmap-parents">' + " / ".join(
+            f'<span class="{"roadmap-context" if parent.context else ""}">'
+            f'<a href="/items/{quote(parent.key, safe="")}">{html.escape(parent.key)}</a> '
+            f'{html.escape(display_name(parent.item.get("summary")))}'
+            f'{context_note if parent.context else ""}</span>'
+            for parent in parents
+        ) + "</div>"
+    return f"<li>{context}{row}</li>"
 
 
 def render_roadmap_page(
-    boards: list[str],
+    boards: list[dict[str, Any]],
     board: str | None,
     roadmap: Roadmap | None,
     *,
     include_done: bool,
     message: str | None = None,
+    warning: str | None = None,
 ) -> str:
     """Read-only: the selected board's issues in the order to work on
-    them (see roadmap.build_roadmap), as an Epic -> children tree."""
+    them (see roadmap.build_roadmap), with parent context on each task."""
+    names = [str(entry["name"]) for entry in boards]
     board_options = "".join(
-        f'<option value="{html.escape(name)}"{" selected" if name == board else ""}>{html.escape(name)}</option>'
-        for name in boards
+        f'<option value="{html.escape(str(entry["id"]))}"'
+        f'{" selected" if str(entry["id"]) == board else ""}>'
+        f'{html.escape(str(entry["name"]))}'
+        f'{" (#" + html.escape(str(entry["id"])) + ")" if names.count(str(entry["name"])) > 1 else ""}</option>'
+        for entry in boards
     )
     controls = (
         '<div class="roadmap-controls">'
@@ -5583,17 +5597,18 @@ def render_roadmap_page(
     )
     if message:
         content = f"<p>{html.escape(message)}</p>"
-    elif roadmap is None or not roadmap.roots:
+    elif roadmap is None or not roadmap.count:
         content = "<p>Nothing to work on: this board has no open issues in the local cache.</p>"
     else:
         content = (
             f'<p style="opacity: .7">{roadmap.count} issue{"" if roadmap.count == 1 else "s"} in work order: '
             "Jira board rank, with blocked issues moved after their open blockers.</p>"
-            f'<ul class="roadmap-tree">{"".join(_roadmap_node_html(node) for node in roadmap.roots)}</ul>'
+            f'<ul class="roadmap-tree">{"".join(_roadmap_node_html(node, parents) for parents, node in ordered_work(roadmap))}</ul>'
         )
     body = f"""
     {ROADMAP_STYLE}
     <header><h1>Roadmap</h1>{controls if boards else ""}</header>
+    {f'<p role="status">{html.escape(warning)}</p>' if warning else ""}
     {content}
     """
     return page(body, title="Roadmap - Jira Workbench", active_nav="roadmap")
@@ -7356,21 +7371,30 @@ def create_app(
         jira_boards = [
             b for b in load_cached_boards(jira_dir) if b.get("kind") == "jira" and b.get("id") is not None and b.get("name")
         ]
-        names = sorted({str(b["name"]) for b in jira_boards}, key=str.lower)
+        jira_boards.sort(key=lambda entry: (str(entry["name"]).lower(), str(entry["id"])))
         include_done = done == "1"
-        if not names:
+        if not jira_boards:
             return render_roadmap_page(
                 [], None, None, include_done=include_done,
                 message="No Jira boards cached yet -- run `jira-wb meta refresh --boards`.",
             )
-        selected = board if board in names else (config.view_board if config.view_board in names else names[0])
-        board_entry = next(b for b in jira_boards if b["name"] == selected)
+        requested = board or config.view_board
+        board_entry = next((entry for entry in jira_boards if str(entry["id"]) == requested), None)
+        if board_entry is None:
+            board_entry = next((entry for entry in jira_boards if entry["name"] == requested), jira_boards[0])
+        selected = str(board_entry["id"])
         try:
             items = all_items(jira_dir, config)
         except ViewError as exc:
-            return render_roadmap_page(names, selected, None, include_done=include_done, message=str(exc))
+            return render_roadmap_page(jira_boards, selected, None, include_done=include_done, message=str(exc))
+        warning = None
+        if board_entry.get("boardKeys") is None or board_entry.get("backlogKeys") is None:
+            warning = "Some board rank data is unavailable; unranked tasks use issue-key order. Refresh the cached boards."
+        if not board_entry.get("predicate"):
+            warning = "This board filter cannot be evaluated locally; only explicitly cached board issues are shown."
         return render_roadmap_page(
-            names, selected, build_roadmap(items, board_entry, include_done=include_done), include_done=include_done
+            jira_boards, selected, build_roadmap(items, board_entry, include_done=include_done),
+            include_done=include_done, warning=warning,
         )
 
     @app.get("/assistant", response_class=HTMLResponse)

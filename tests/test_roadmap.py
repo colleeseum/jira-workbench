@@ -94,7 +94,7 @@ def test_work_order_breaks_a_blocking_cycle_in_rank_order() -> None:
     ordered, cycle = work_order(ranked, {item["key"]: item for item in ranked})
 
     assert _keys(ordered) == ["C", "A", "B"]
-    assert cycle == {"A"}
+    assert cycle == {"A", "B"}
 
 
 def test_build_roadmap_groups_under_epics_numbers_work_items_and_orders_groups_by_first_item() -> None:
@@ -154,7 +154,7 @@ def test_build_roadmap_flags_cycle_members() -> None:
 
     roadmap = build_roadmap(items, _board(["A", "B"]))
 
-    assert {node.key: node.in_cycle for node in roadmap.roots} == {"A": True, "B": False}
+    assert {node.key: node.in_cycle for node in roadmap.roots} == {"A": True, "B": True}
 
 
 def test_build_roadmap_survives_a_parent_loop() -> None:
@@ -163,3 +163,59 @@ def test_build_roadmap_survives_a_parent_loop() -> None:
     roadmap = build_roadmap(items, _board(["A", "B"]))
 
     assert sorted(key for _, key, _ in _flatten(roadmap)) == ["A", "B"]
+
+
+def test_cycle_does_not_release_or_flag_downstream_tasks() -> None:
+    ranked = [_item("DOWN", blocked_by=["A"]), _item("A", blocked_by=["B"]), _item("B", blocked_by=["A"])]
+    ordered, cycle = work_order(ranked, {item["key"]: item for item in ranked})
+    assert _keys(ordered) == ["A", "B", "DOWN"]
+    assert cycle == {"A", "B"}
+
+
+def test_self_link_is_flagged_as_cycle() -> None:
+    items = [_item("A", blocked_by=["A"])]
+    assert work_order(items, {"A": items[0]})[1] == {"A"}
+
+
+def test_work_order_survives_a_large_dependency_chain() -> None:
+    items = [_item(f"T-{i}", blocked_by=[f"T-{i+1}"] if i < 1199 else []) for i in range(1200)]
+    ordered, cycle = work_order(items, {item["key"]: item for item in items})
+    assert _keys(ordered) == list(reversed(_keys(items)))
+    assert cycle == set()
+
+
+def test_parent_context_does_not_reorder_interleaved_work() -> None:
+    from jira_workbench.roadmap import ordered_work
+
+    items = [_item("A", parent="E1"), _item("B", parent="E2"), _item("C", parent="E1", blocked_by=["B"])]
+    rows = ordered_work(build_roadmap(items, _board(["A", "B", "C"])))
+    assert [node.key for _, node in rows] == ["A", "B", "C"]
+    assert [[p.key for p in parents] for parents, _ in rows] == [["E1"], ["E2"], ["E1"]]
+
+
+def test_roadmap_uses_selected_board_predicate_and_backlog_when_names_collide() -> None:
+    board = _board(["SAT-1"], ["SAT-2"])
+    board["predicate"] = {"op": "eq", "field": "project", "value": "SAT"}
+    items = [
+        _item("SAT-1", scope="backlog") | {"project": "SAT"},
+        _item("SAT-2", scope="active") | {"project": "SAT"},
+        _item("OTHER-1") | {"project": "OTHER"},
+    ]
+    assert _keys(board_rank_order(items, board)) == ["SAT-1", "SAT-2"]
+
+
+def test_unsupported_board_filter_shows_only_explicit_cached_members() -> None:
+    board = _board(["SAT-1"])
+    board["predicate"] = None
+    assert _keys(board_rank_order([_item("SAT-1", on_board=False), _item("SAT-2")], board)) == ["SAT-1"]
+
+
+def test_deep_parent_context_does_not_hit_python_recursion_limit() -> None:
+    from jira_workbench.roadmap import ordered_work
+
+    items = [_item(f"T-{i}", parent=f"T-{i+1}" if i < 1199 else "", on_board=i == 0) for i in range(1200)]
+    rows = ordered_work(build_roadmap(items, _board(["T-0"])))
+    assert len(rows) == 1
+    parents, task = rows[0]
+    assert len(parents) == 1199
+    assert task.key == "T-0"

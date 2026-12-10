@@ -7705,7 +7705,7 @@ def test_roadmap_page_selects_the_requested_board(tmp_path: Path) -> None:
 
     response = client.get("/roadmap", params={"board": "B board"})
 
-    assert '<option value="B board" selected>' in response.text
+    assert '<option value="2" selected>B board</option>' in response.text
 
 
 def test_roadmap_page_without_cached_boards_explains_how_to_get_them(tmp_path: Path) -> None:
@@ -7900,3 +7900,49 @@ def test_web_push_displays_errors_even_if_failure_count_is_zero(tmp_path: Path, 
     location = client.post("/items/push-all", follow_redirects=False).headers["location"]
     assert "flash_kind=error" in location
     assert "created+SAT-1000" in location
+
+
+def test_roadmap_renders_work_positions_in_strict_order_across_parents() -> None:
+    from jira_workbench.roadmap import build_roadmap
+    from jira_workbench.server import render_roadmap_page
+    from test_roadmap import _item, _board
+
+    items = [_item("SAT-1", parent="E1"), _item("SAT-2", parent="E2"), _item("SAT-3", parent="E1", blocked_by=["SAT-2"])]
+    text = render_roadmap_page([], None,
+                               build_roadmap(items, _board(["SAT-1", "SAT-2", "SAT-3"])), include_done=False)
+    assert re.findall(r'roadmap-pos">(\d+)\.', text) == ["1", "2", "3"]
+    assert text.index('href="/items/SAT-2"') < text.index('href="/items/SAT-3"')
+    assert "E1" in text and "E2" in text
+
+
+def test_roadmap_selects_same_name_boards_by_id(tmp_path: Path) -> None:
+    client = _roadmap_client(tmp_path, boards=[
+        _roadmap_board("Team", ["SAT-1", "SAT-2"], 1),
+        _roadmap_board("Team", ["SAT-2", "SAT-1"], 2),
+    ])
+    text = client.get("/roadmap", params={"board": "2"}).text
+    assert '<option value="1">Team (#1)</option>' in text
+    assert '<option value="2" selected>Team (#2)</option>' in text
+
+
+def test_roadmap_warns_when_rank_cache_is_unavailable(tmp_path: Path) -> None:
+    board = _roadmap_board("Team", [], 1)
+    board["boardKeys"] = None
+    text = _roadmap_client(tmp_path, boards=[board]).get("/roadmap").text
+    assert "rank data is unavailable" in text
+    assert 'href="/items/SAT-1"' in text
+
+
+def test_roadmap_escapes_issue_and_board_content() -> None:
+    from jira_workbench.roadmap import build_roadmap
+    from jira_workbench.server import render_roadmap_page
+    from test_roadmap import _item, _board
+
+    item = _item("SAT-1", parent="SAT-100") | {"summary": '<script>alert("task")</script>', "epicSummary": '<img src=x onerror="bad()">'}
+    board = _board(["SAT-1"]) | {"name": '<script>alert("board")</script>'}
+    item["boards"] = [board["name"]]
+    text = render_roadmap_page([board], "1", build_roadmap([item], board), include_done=False)
+    assert '<script>alert(' not in text
+    assert '<img src=x' not in text
+    assert '&lt;script&gt;' in text
+    assert '&lt;img src=x' in text
