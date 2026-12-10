@@ -586,6 +586,11 @@ def build_background_sync(
 def run_sync_command(args: argparse.Namespace, config: WorkbenchConfig) -> int:
     """`jira-wb sync`, run under sync_lock so it never overlaps serve --watch's
     background refresh (or another sync) writing the same directory."""
+    # Reject an incomplete Jira command before creating a cache/lock file.
+    # The command helper owns the existing diagnostic and exit code.
+    if args.source != "freshdesk" and not args.project and not config.resolved_projects():
+        if args.source != "all" or not config.freshdesk_sources:
+            return _run_sync_command_locked(args, config)
     with cli_sync_lock(resolve_jira_dir(args.jira_dir, config.jira_dir)):
         return _run_sync_command_locked(args, config)
 
