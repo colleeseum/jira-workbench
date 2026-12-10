@@ -183,7 +183,7 @@ def raise_if_project_read_only(jira_dir: Path, key: str) -> None:
 
 
 def set_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any]:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return set_draft_field(jira_dir, key, field, value)
     raise_if_project_read_only(jira_dir, key)
     shadow = ensure_shadow(jira_dir, key)
@@ -197,7 +197,7 @@ def set_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any
 
 
 def unset_field(jira_dir: Path, key: str, field: str) -> dict[str, Any]:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return unset_draft_field(jira_dir, key, field)
     raise_if_project_read_only(jira_dir, key)
     shadow = ensure_shadow(jira_dir, key)
@@ -417,7 +417,7 @@ def set_status_change(
 
 
 def commit_shadow(jira_dir: Path, key: str) -> dict[str, Any]:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return commit_draft(jira_dir, key)
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
@@ -472,7 +472,7 @@ def field_value(issue: dict[str, Any], field: str) -> Any:
 
 
 def render_diff(jira_dir: Path, key: str) -> str:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return render_draft(jira_dir, key)
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
@@ -754,23 +754,23 @@ def push_dependencies(jira_dir: Path, keys: list[str]) -> dict[str, set[str]]:
     selected = set(keys)
     dependencies: dict[str, set[str]] = {key: set() for key in keys}
     for key in keys:
-        shadow = load_shadow(jira_dir, key)
+        shadow = load_draft(jira_dir, key) if is_draft_key(key, jira_dir) else load_shadow(jira_dir, key)
         if shadow is None:
             continue
-        parent_key = shadow_parent_key(shadow)
+        parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
         if parent_key in selected and parent_key != key:
             dependencies[key].add(parent_key)
     return dependencies
 
 
 def unselected_parent_blocker(jira_dir: Path, key: str, selected: set[str]) -> str | None:
-    shadow = load_shadow(jira_dir, key)
+    shadow = load_draft(jira_dir, key) if is_draft_key(key, jira_dir) else load_shadow(jira_dir, key)
     if shadow is None:
         return None
-    parent_key = shadow_parent_key(shadow)
+    parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
     if parent_key is None or parent_key in selected:
         return None
-    if is_draft_key(parent_key):
+    if is_draft_key(parent_key, jira_dir):
         return f"parent {parent_key} is a draft that has not been pushed yet"
     parent_shadow = optional_shadow(jira_dir, parent_key)
     if parent_shadow is not None:
@@ -1069,84 +1069,70 @@ def push_shadows(
     component_field_for: Callable[[str], str] | None = None,
     index_component_fields: ComponentFields = None,
 ) -> PushResult:
-    """Pushes the staged shadows for `keys` (all shadows when empty). `component_field_for`
-    resolves each issue's own project's component field, for pushes spanning several projects;
-    without it every issue uses `component_field`. `index_component_fields` is passed to each
-    post-push index rebuild (see refresh_local_issue_after_push)."""
+    """Push drafts and shadows in a shared parent dependency order.
+
+    Per-issue component fields and project-specific index mappings are preserved.
+    Dry runs carry successful draft validation in memory without rewriting files.
+    """
     requested = list(keys) if keys else all_draft_keys(jira_dir) + all_shadow_keys(jira_dir)
-    draft_keys = [key for key in requested if is_draft_key(key)]
-    shadow_keys = [key for key in requested if not is_draft_key(key)]
-    # Drafts first: a shadow on an existing issue may name a draft as its
-    # new parent, and that reference is rewritten to the real key on create.
-    draft_result = (
-        push_drafts(
-            jira_dir,
-            draft_keys,
-            jira_client,
-            dry_run=dry_run,
-            progress=progress,
-            component_field=component_field,
-            index_component_fields=index_component_fields,
-        )
-        if draft_keys
-        else PushResult(pushed=0, skipped=0, blocked=0, failed=0)
-    )
-    selected, dependencies = order_push_keys(jira_dir, shadow_keys)
+    selected, dependencies = order_push_keys(jira_dir, requested)
     selected_set = set(selected)
-    pushed, skipped, blocked, failed = (
-        draft_result.pushed,
-        draft_result.skipped,
-        draft_result.blocked,
-        draft_result.failed,
-    )
-    errors: list[str] = list(draft_result.errors)
+    pushed = skipped = blocked = failed = 0
+    errors: list[str] = []
     results: dict[str, str] = {}
+    validated_drafts: dict[str, str] = {}
     total = len(selected)
     for index, key in enumerate(selected, start=1):
         unmet = sorted(
             (dependency for dependency in dependencies.get(key, set()) if results.get(dependency) != "pushed"),
             key=issue_key_sort_key,
         )
-        if unmet:
-            blocked += 1
-            results[key] = "blocked"
-            if progress:
-                progress(f"{key}: blocked, dependency did not push: {', '.join(unmet)}")
-            continue
         blocker = unselected_parent_blocker(jira_dir, key, selected_set)
-        if blocker:
+        if unmet or blocker:
             blocked += 1
             results[key] = "blocked"
             if progress:
-                progress(f"{key}: blocked, {blocker}")
+                detail = f"dependency did not push: {', '.join(unmet)}" if unmet else blocker
+                progress(f"{key}: blocked, {detail}")
+            continue
+        if is_draft_key(key, jira_dir):
+            result = push_drafts(
+                jira_dir, [key], jira_client, dry_run=dry_run, progress=progress,
+                component_field=component_field, index_component_fields=index_component_fields,
+                validated_parents=validated_drafts,
+            )
+            pushed += result.pushed
+            skipped += result.skipped
+            blocked += result.blocked
+            failed += result.failed
+            errors.extend(result.errors)
+            status = "pushed" if result.pushed and not (result.failed or result.blocked) else "failed"
+            results[key] = status
+            if dry_run and status == "pushed":
+                validated_drafts[key] = key
             continue
         if progress:
             progress(f"{key}: pushing ({index}/{total})")
         try:
-            result = push_key(
-                jira_dir,
-                key,
-                jira_client,
-                dry_run=dry_run,
-                progress=progress,
+            status = push_key(
+                jira_dir, key, jira_client, dry_run=dry_run, progress=progress,
                 component_field=component_field_for(key) if component_field_for else component_field,
                 index_component_fields=index_component_fields,
             )
         except ShadowError as exc:
             failed += 1
-            error = str(exc)
-            errors.append(error)
+            errors.append(str(exc))
             results[key] = "failed"
             if progress:
-                progress(f"{key}: failed: {error}")
+                progress(f"{key}: failed: {exc}")
             continue
-        if result == "pushed":
+        if status == "pushed":
             pushed += 1
-        elif result == "blocked":
+        elif status == "blocked":
             blocked += 1
         else:
             skipped += 1
-        results[key] = result
+        results[key] = status
     return PushResult(pushed=pushed, skipped=skipped, blocked=blocked, failed=failed, errors=tuple(errors))
 
 
@@ -1176,8 +1162,11 @@ DRAFT_FIELD_ORDER = ("type", "summary", "parent", "component", "priority", "fixV
 
 
 
-def is_draft_key(key: str) -> bool:
-    return key.upper().startswith(DRAFT_PREFIX) and key[len(DRAFT_PREFIX):].isdigit()
+def is_draft_key(key: str, jira_dir: Path | None = None) -> bool:
+    if not (key.upper().startswith(DRAFT_PREFIX) and key[len(DRAFT_PREFIX):].isdigit()):
+        return False
+    # Synced Jira identities take precedence over the local placeholder syntax.
+    return jira_dir is None or find_existing_issue(jira_dir / "components", key.upper()) is None
 
 
 
@@ -1197,6 +1186,8 @@ def _next_draft_key(jira_dir: Path) -> str:
     stored = counter.get("next") if isinstance(counter, dict) else None
     existing = [int(key[len(DRAFT_PREFIX):]) for key in all_draft_keys(jira_dir)]
     number = max([stored if isinstance(stored, int) else 1, *(n + 1 for n in existing)])
+    while not is_draft_key(f"{DRAFT_PREFIX}{number}", jira_dir):
+        number += 1
     write_json(counter_path, {"next": number + 1})
     return f"{DRAFT_PREFIX}{number}"
 
@@ -1273,6 +1264,7 @@ def create_draft(
     project: str,
     fields: dict[str, Any],
     component_field: str = "components",
+    placement: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     project = project.strip().upper()
     if not project:
@@ -1284,7 +1276,7 @@ def create_draft(
     if missing:
         raise ShadowError(f"a draft needs {' and '.join(missing)}")
     parent = cleaned.get("parent")
-    if isinstance(parent, str) and is_draft_key(parent) and load_draft(jira_dir, parent) is None:
+    if isinstance(parent, str) and is_draft_key(parent, jira_dir) and load_draft(jira_dir, parent) is None:
         raise ShadowError(f"parent {parent} is not an existing draft")
     drafts_dir(jira_dir).mkdir(parents=True, exist_ok=True)
     draft = {
@@ -1296,6 +1288,8 @@ def create_draft(
         "createdAt": now(),
         "updatedAt": now(),
     }
+    if placement is not None:
+        draft["placement"] = dict(placement)
     save_draft(jira_dir, draft)
     return draft
 
@@ -1303,11 +1297,15 @@ def create_draft(
 
 def set_draft_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any]:
     draft = require_draft(jira_dir, key)
+    if is_project_read_only(jira_dir, str(draft["project"])):
+        raise ShadowError(f"project {draft['project']} is read-only")
     cleaned = _clean_draft_fields({field: value})
     fields = draft.setdefault("fields", {})
     if field in cleaned:
         if field == "parent" and cleaned[field] == str(draft["key"]):
             raise ShadowError(f"{key} cannot be its own parent")
+        if field == "parent" and is_draft_key(cleaned[field], jira_dir) and load_draft(jira_dir, cleaned[field]) is None:
+            raise ShadowError(f"parent {cleaned[field]} is not an existing draft")
         fields[field] = cleaned[field]
     elif field in _DRAFT_REQUIRED:
         raise ShadowError(f"{key}: {field} cannot be empty")
@@ -1323,6 +1321,8 @@ def unset_draft_field(jira_dir: Path, key: str, field: str) -> dict[str, Any]:
     if field in _DRAFT_REQUIRED:
         raise ShadowError(f"{key}: {field} is required on a draft and cannot be unset")
     draft = require_draft(jira_dir, key)
+    if is_project_read_only(jira_dir, str(draft["project"])):
+        raise ShadowError(f"project {draft['project']} is read-only")
     draft.setdefault("fields", {}).pop(field, None)
     draft["state"] = "working"
     save_draft(jira_dir, draft)
@@ -1389,6 +1389,9 @@ def render_draft(jira_dir: Path, key: str) -> str:
     draft = require_draft(jira_dir, key)
     fields = draft.get("fields") if isinstance(draft.get("fields"), dict) else {}
     lines = [f"{draft['key']} (new {draft.get('project')} issue, {draft.get('state', 'working')})"]
+    placement = draft.get("placement")
+    if isinstance(placement, dict):
+        lines.append(f"+ board placement: {placement.get('boardId')} / {placement.get('scope')}")
     for field in DRAFT_FIELD_ORDER:
         if field not in fields:
             continue
@@ -1556,6 +1559,7 @@ def push_drafts(
     progress: Progress | None = print,
     component_field: str = "components",
     index_component_fields: ComponentFields = None,
+    validated_parents: dict[str, str] | None = None,
 ) -> PushResult:
     """Create every selected draft in Jira, parents before children.
 
@@ -1569,7 +1573,7 @@ def push_drafts(
     selected = _order_drafts(jira_dir, [key.upper() for key in dict.fromkeys(keys)])
     pushed = skipped = blocked = failed = 0
     errors: list[str] = []
-    created: dict[str, str] = {}
+    created: dict[str, str] = dict(validated_parents or {})
     type_fields_cache: dict[str, dict[str, dict[str, object]]] = {}
     reporter_cache: dict[str, Any] = {}
     previously_pushed = pushed_draft_keys(jira_dir)
@@ -1588,7 +1592,7 @@ def push_drafts(
                 progress(f"{key}: blocked, project {project} is read-only")
             continue
         parent = _draft_parent(draft)
-        if parent and is_draft_key(parent):
+        if parent and is_draft_key(parent, jira_dir):
             if parent in created:
                 parent = created[parent]
             elif parent in previously_pushed:
@@ -1642,6 +1646,25 @@ def push_drafts(
                     progress(f"{real_key}: set {', '.join(sorted(deferred))} after create")
             except Exception as exc:  # noqa: BLE001 -- the issue exists; report, don't undo
                 error = f"{key}: created {real_key}, but setting {', '.join(sorted(deferred))} failed: {exc}"
+                failed += 1
+                errors.append(error)
+                if progress:
+                    progress(error)
+        placement = draft.get("placement")
+        if isinstance(placement, dict):
+            from .metadata import move_issue_to_backlog, move_issue_to_board, refresh_boards_api
+
+            try:
+                if placement.get("scope") == "backlog":
+                    move_issue_to_backlog(jira_client, placement.get("boardId"), real_key)
+                elif placement.get("scope") == "active":
+                    move_issue_to_board(jira_client, placement.get("boardId"), real_key)
+                else:
+                    raise ShadowError("invalid saved board scope")
+                refresh_boards_api(jira_dir, project, jira_client, str(draft.get("componentField") or component_field))
+            except Exception as exc:
+                failed += 1
+                error = f"{key}: created {real_key}, but board placement failed: {exc}"
                 errors.append(error)
                 if progress:
                     progress(error)

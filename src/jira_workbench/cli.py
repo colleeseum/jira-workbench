@@ -1072,7 +1072,7 @@ def run_issue(
 
     if args.issue_command == "create":
         parent_arg = str(args.parent).strip() if args.parent else ""
-        if args.push and is_draft_key(parent_arg):
+        if args.push and is_draft_key(parent_arg, jira_dir):
             raise IssueError(
                 f"parent {parent_arg} is a draft with no Jira key yet: stage this issue as a draft too "
                 "(omit --push) and `shadow push` both"
@@ -1518,7 +1518,7 @@ def run_shadow(args: argparse.Namespace, jira_dir: Path, config: object) -> int:
 
     if args.shadow_command == "discard":
         for key in args.keys:
-            if not is_draft_key(key):
+            if not is_draft_key(key, jira_dir):
                 raise ShadowError(f"{key} is not a draft; only DRAFT-<n> keys can be discarded")
             discard_draft(jira_dir, key)
             print(f"{key}: discarded draft")

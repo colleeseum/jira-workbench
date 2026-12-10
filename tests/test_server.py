@@ -7752,3 +7752,72 @@ def test_post_push_all_creates_drafts_parent_first(tmp_path: Path, monkeypatch: 
     assert [fields["summary"] for fields in jira.created] == ["Parent", "Child"]
     assert jira.created[1]["parent"] == {"key": "SAT-1000"}
     assert all_draft_keys(tmp_path) == []
+
+
+@pytest.mark.parametrize("scope", ["active", "backlog"])
+def test_saved_draft_keeps_and_applies_board_placement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str) -> None:
+    import jira_workbench.metadata as metadata
+
+    client = _synced_client(tmp_path, _pushable_config())
+    write_json(tmp_path / "meta/SAT/boards.json", {"boards": [{"id": 7, "name": "Team"}]})
+    def no_jira(_config: object) -> object:
+        raise AssertionError("draft save must stay offline")
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", no_jira)
+    response = client.post("/items/new", data={
+        "project": "SAT", "type": "Story", "summary": "Board child", "description": "Details",
+        "board": "Team", "target_scope": scope, "action": "draft",
+    }, follow_redirects=False)
+    assert "saved+as+a+draft" in response.headers["location"]
+    assert load_draft(tmp_path, "DRAFT-1")["placement"] == {"boardId": 7, "scope": scope}
+    assert f"Board 7: {scope}" in client.get("/items/push-review").text
+    events = []
+    monkeypatch.setattr(metadata, "move_issue_to_backlog", lambda c, b, k: events.append(("backlog", b, k)))
+    monkeypatch.setattr(metadata, "move_issue_to_board", lambda c, b, k: events.append(("active", b, k)))
+    monkeypatch.setattr(metadata, "refresh_boards_api", lambda *a, **kw: None)
+    jira = DraftJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: jira)
+    response = client.post("/items/push-all", follow_redirects=False)
+    assert "flash_kind=success" in response.headers["location"]
+    assert events == [(scope, 7, "SAT-1000")]
+
+
+def test_push_all_orders_cross_project_draft_parent_before_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _synced_client(tmp_path, _pushable_config())
+    set_field(tmp_path, "SAT-1", "summary", "Existing change")
+    parent = str(create_draft(tmp_path, project="PLAT", fields={"type": "Epic", "summary": "Parent"})["key"])
+    _draft(tmp_path, type="Story", summary="Child", parent=parent)
+    jira = DraftJiraClient(updated=str(load_shadow(tmp_path, "SAT-1")["baseUpdated"]))
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: jira)
+    response = client.post("/items/push-all", follow_redirects=False)
+    assert "3+pushed" in response.headers["location"]
+    assert "flash_kind=success" in response.headers["location"]
+    assert [f["summary"] for f in jira.created] == ["Parent", "Child"]
+    assert jira.created[1]["parent"] == {"key": "SAT-1000"}
+    assert all_draft_keys(tmp_path) == []
+
+
+def test_web_draft_push_displays_deferred_update_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class RejectUpdate(DraftJiraClient):
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            raise RuntimeError("Version rejected")
+
+    client = _synced_client(tmp_path, _pushable_config())
+    _draft(tmp_path, type="Story", summary="Child", fixVersion="missing")
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: RejectUpdate())
+    response = client.post("/items/push-all", follow_redirects=False)
+    location = response.headers["location"]
+    assert "flash_kind=error" in location
+    assert "created+SAT-1000" in location
+    assert "Version+rejected" in location
+
+
+def test_web_push_displays_errors_even_if_failure_count_is_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jira_workbench.shadow import PushResult
+
+    client = _synced_client(tmp_path, _pushable_config())
+    _draft(tmp_path, type="Story", summary="Child")
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: DraftJiraClient())
+    monkeypatch.setattr(jira_workbench.server, "push_shadows", lambda *a, **kw: PushResult(1, 0, 0, 0, ("created SAT-1000, update failed",)))
+    location = client.post("/items/push-all", follow_redirects=False).headers["location"]
+    assert "flash_kind=error" in location
+    assert "created+SAT-1000" in location

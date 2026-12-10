@@ -4831,6 +4831,7 @@ def render_issue_create_page(
         scope_label = "Active" if target_scope_value == "active" else "Backlog"
         scope_notice = (
             f'<p><em>Will be created in: {html.escape(scope_label)} of {html.escape(board_value)}</em></p>'
+            '<p>Saving as a draft keeps this board placement for the later push.</p>'
         )
 
     body = f"""
@@ -4890,6 +4891,10 @@ def _draft_review_html(draft: dict[str, Any], return_to: str) -> str:
             continue
         text = ", ".join(value) if isinstance(value, list) else str(value)
         rows.append(f"<tr><th>{html.escape(label)}</th><td>{html.escape(text)}</td></tr>")
+    placement = as_dict(draft.get("placement"))
+    if placement:
+        text = f"Board {placement.get('boardId')}: {placement.get('scope')}"
+        rows.append(f"<tr><th>Board placement</th><td>{html.escape(text)}</td></tr>")
     description = str(fields.get("description") or "")
     description_html = f"<pre>{html.escape(description)}</pre>" if description else ""
     summary = f"{key} — new {draft.get('project')} issue: {fields.get('summary') or ''}"
@@ -6253,6 +6258,12 @@ def create_app(
             # Staged locally only: no Jira call here at all. Whether the
             # type accepts each field is checked against Jira's create
             # metadata when the draft is pushed (or push-validated).
+            placement = None
+            if board and target_scope:
+                entry = _find_board_entry(jira_dir, project, board)
+                if entry is None or entry.get("id") is None or target_scope not in {"active", "backlog"}:
+                    return back_to_form("Cannot save requested board placement; reload the board and try again")
+                placement = {"boardId": entry["id"], "scope": target_scope}
             try:
                 draft = create_draft(
                     jira_dir,
@@ -6269,6 +6280,7 @@ def create_app(
                         "assignee": assignee_value,
                     },
                     component_field=component_field,
+                    placement=placement,
                 )
             except ShadowError as exc:
                 return back_to_form(str(exc))
@@ -6842,12 +6854,8 @@ def create_app(
 
     @app.post("/items/push-all", dependencies=[Depends(_require_same_origin)])
     def post_push_all_modified(return_to: str = Form("")) -> RedirectResponse:
-        # The Items list's own "Push N modified" button (see
-        # render_items_page) -- every locally modified issue, not just
-        # whatever the current filter happens to show, grouped by project
-        # since api_client_from_config/push_shadows are project-scoped
-        # (one live Jira client per project, unlike a single-item push
-        # which already knows its one project).
+        # All projects share one Jira connection. Keep one dependency graph
+        # across projects so parents are pushed before their children.
         target = _local_href(return_to) or "/"
         separator = "&" if "?" in target else "?"
 
@@ -6871,29 +6879,21 @@ def create_app(
         if not keys_by_project:
             return redirect("Nothing to push", "success")
 
-        pushed = blocked = failed = 0
-        errors: list[str] = []
-        for project, keys in keys_by_project.items():
-            try:
-                _, client = api_client_from_config(project, config.jira_url, config.jira_email, config.jira_api_token)
-            except MetadataError as exc:
-                failed += len(keys)
-                errors.append(str(exc))
-                continue
-            component_field = config.effective_component_field(project) or "components"
-            result = push_shadows(
-                jira_dir,
-                keys,
-                client,
-                component_field=component_field,
-                index_component_fields=config.component_fields_by_project(),
-            )
-            pushed += result.pushed
-            blocked += result.blocked
-            failed += result.failed
-            errors.extend(result.errors)
+        project_for = {key: project for project, keys in keys_by_project.items() for key in keys}
+        project = next(iter(keys_by_project))
+        try:
+            _, client = api_client_from_config(project, config.jira_url, config.jira_email, config.jira_api_token)
+        except MetadataError as exc:
+            return redirect(str(exc), "error")
+        result = push_shadows(
+            jira_dir, list(project_for), client,
+            component_field_for=lambda key: config.effective_component_field(project_for[key]) or "components",
+            index_component_fields=config.component_fields_by_project(),
+        )
+        pushed, blocked, failed = result.pushed, result.blocked, result.failed
+        errors = list(result.errors)
 
-        if failed:
+        if failed or errors:
             detail_suffix = f": {errors[0]}" if errors else ""
             return redirect(f"{pushed} pushed, {failed} failed{detail_suffix}", "error")
         if blocked:

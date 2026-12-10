@@ -1371,3 +1371,106 @@ def test_push_refuses_links_staged_before_project_became_read_only(tmp_path: Pat
     assert client.update_calls == []
     assert load_shadow(jira_dir, "SAT-1")["links"][0]["key"] == "SAT-2"
 
+@pytest.mark.parametrize("parent", ["DRAFT-999", "discarded"])
+def test_draft_parent_edit_requires_existing_draft(tmp_path: Path, parent: str) -> None:
+    key = draft(tmp_path, type="Story", summary="Child")
+    if parent == "discarded":
+        parent = draft(tmp_path, type="Epic", summary="Gone")
+        discard_draft(tmp_path, parent)
+    before = load_draft(tmp_path, key)
+    with pytest.raises(ShadowError, match="not an existing draft"):
+        set_field(tmp_path, key, "parent", parent)
+    assert load_draft(tmp_path, key) == before
+
+
+@pytest.mark.parametrize("operation", ["set", "unset"])
+def test_draft_field_edits_recheck_read_only_project(tmp_path: Path, operation: str) -> None:
+    key = draft(tmp_path, type="Story", summary="Child", priority="High")
+    before = load_draft(tmp_path, key)
+    write_project_registry(tmp_path, (ProjectSettings(key="SAT", read_only=True),))
+    with pytest.raises(ShadowError, match="project SAT is read-only"):
+        if operation == "set":
+            set_field(tmp_path, key, "priority", "Low")
+        else:
+            unset_field(tmp_path, key, "priority")
+    assert load_draft(tmp_path, key) == before
+
+
+def test_synced_draft_project_issue_uses_shadow_and_allocator_skips_it(tmp_path: Path) -> None:
+    from jira_workbench.view import detailed_shadow_report_lines
+
+    write_json(tmp_path / "components/_unassigned/DRAFT-1/issue.json", {
+        "key": "DRAFT-1", "fields": {"summary": "Real issue", "project": {"key": "DRAFT"}},
+    })
+    key = draft(tmp_path, type="Story", summary="Local draft")
+    assert key == "DRAFT-2"
+    set_field(tmp_path, "DRAFT-1", "summary", "Real edit")
+    set_field(tmp_path, "DRAFT-1", "priority", "High")
+    unset_field(tmp_path, "DRAFT-1", "priority")
+    commit_shadow(tmp_path, "DRAFT-1")
+    assert load_shadow(tmp_path, "DRAFT-1")["fields"] == {"summary": "Real edit"}
+    assert "Real edit" in render_diff(tmp_path, "DRAFT-1")
+    assert "Real edit" in "\n".join(detailed_shadow_report_lines(tmp_path, ["DRAFT-1"]))
+    assert load_draft(tmp_path, key)["fields"]["summary"] == "Local draft"
+    # Even a pre-existing collision must not redirect a synced issue's edits.
+    write_json(tmp_path / "drafts/DRAFT-1.json", {"key": "DRAFT-1", "fields": {"summary": "Unrelated"}})
+    set_field(tmp_path, "DRAFT-1", "summary", "Still real")
+    assert load_draft(tmp_path, "DRAFT-1")["fields"]["summary"] == "Unrelated"
+
+
+@pytest.mark.parametrize("valid_parent", [True, False])
+def test_dry_run_orders_draft_parent_and_existing_child_without_writing(tmp_path: Path, valid_parent: bool) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    parent = draft(jira_dir, type="Epic" if valid_parent else "Unavailable", summary="Parent")
+    set_field(jira_dir, "SAT-1", "parent", {"key": parent})
+    before = {p.relative_to(jira_dir): p.read_bytes() for p in jira_dir.rglob('*') if p.is_file()}
+    client = DraftJiraClient(updated=str(load_shadow(jira_dir, "SAT-1")["baseUpdated"]))
+
+    result = push_shadows(jira_dir, ["SAT-1", parent], client, dry_run=True, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == ((2, 0, 0) if valid_parent else (0, 1, 1))
+    assert client.created == [] and client.update_calls == []
+    assert before == {p.relative_to(jira_dir): p.read_bytes() for p in jira_dir.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize("failing_parent", [False, True])
+def test_draft_child_waits_for_existing_parent_shadow(tmp_path: Path, failing_parent: bool) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    set_field(jira_dir, "SAT-1", "type", "Epic")
+    key = draft(jira_dir, type="Story", summary="Child", parent="SAT-1")
+
+    class PromotionClient(DraftJiraClient):
+        promoted = False
+
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            if key == "SAT-1":
+                if failing_parent:
+                    raise RuntimeError("Promotion refused")
+                self.promoted = True
+            super().update_issue_field(key, fields, notify_users=notify_users)
+
+        def issue_create(self, fields: dict[str, Any]) -> dict[str, str]:
+            assert self.promoted, "child created before parent promotion"
+            return super().issue_create(fields)
+
+    client = PromotionClient(updated=str(load_shadow(jira_dir, "SAT-1")["baseUpdated"]))
+    result = push_shadows(jira_dir, [key, "SAT-1"], client, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == ((0, 1, 1) if failing_parent else (2, 0, 0))
+    assert len(client.created) == (0 if failing_parent else 1)
+
+
+def test_deferred_update_failure_marks_failure_and_retry_does_not_recreate(tmp_path: Path) -> None:
+    class RejectUpdate(DraftJiraClient):
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            raise RuntimeError("Version rejected")
+
+    key = draft(tmp_path, type="Story", summary="Child", fixVersion="missing")
+    client = RejectUpdate()
+    result = push_shadows(tmp_path, [key], client, progress=None)
+    assert result.failed == 1
+    assert result.pushed == 1
+    assert "created SAT-1000" in result.errors[0]
+    assert pushed_draft_keys(tmp_path)[key] == "SAT-1000"
+    push_shadows(tmp_path, [], client, progress=None)
+    assert len(client.created) == 1
