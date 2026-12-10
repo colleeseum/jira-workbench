@@ -78,6 +78,7 @@ from .service import (
 )
 from .shadow import (
     ShadowError,
+    shadow_links,
     add_comment,
     all_draft_keys,
     create_draft,
@@ -107,6 +108,7 @@ from .sync import (
 )
 from .view import (
     VIRTUAL_ASSIGNED,
+    load_issue,
     VIRTUAL_NONE,
     ViewError,
     apply_shadow,
@@ -3784,6 +3786,22 @@ def _human_friendly_diff_html(jira_dir: Path, config: WorkbenchConfig, key: str)
     ]
     if comment_items:
         sections.append(f"<p><strong>Comments:</strong></p><ul>{''.join(comment_items)}</ul>")
+
+    link_items = []
+    for link in shadow_links(shadow):
+        target = html.escape(str(link.get("key", "")))
+        link_type = html.escape(str(link.get("type", "")))
+        source, other = (html.escape(key), f'<a href="/items/{target}">{target}</a>')
+        if link.get("direction", "outward") != "outward":
+            source, other = other, html.escape(key)
+        try:
+            target_summary = str(as_dict(load_issue(jira_dir, str(link.get("key", ""))).get("fields")).get("summary") or "")
+        except ViewError:
+            target_summary = ""  # target not synced locally: the key alone still says where it points
+        title = f" &mdash; {html.escape(target_summary)}" if target_summary else ""
+        link_items.append(f"<li>New link: {source} {link_type} &rarr; {other}{title}</li>")
+    if link_items:
+        sections.append(f"<p><strong>Links:</strong></p><ul>{''.join(link_items)}</ul>")
 
     status_change = shadow.get("statusChange")
     if isinstance(status_change, dict):

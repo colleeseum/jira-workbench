@@ -30,7 +30,7 @@ from jira_workbench.server import (
     all_items,
     create_app,
 )
-from jira_workbench.shadow import add_comment, load_shadow, set_field, set_status_change
+from jira_workbench.shadow import add_comment, add_link, load_shadow, set_field, set_status_change
 from jira_workbench.sync import SyncConfig, build_manifest, read_json, sync_project, write_json
 from test_freshdesk import FakeFreshdeskClient, _ticket
 from test_metadata import ApiClient
@@ -2215,7 +2215,19 @@ def test_push_review_page_shows_comments_and_resolution_as_plain_text(tmp_path: 
     assert "<strong>Resolution:</strong> Fixed" in diff_section
 
 
+def test_push_review_page_shows_staged_links(tmp_path: Path) -> None:
+    client = _synced_client(tmp_path)
+    add_link(tmp_path, "SAT-1", "Duplicate", "SAT-2")
+    add_link(tmp_path, "SAT-1", "Blocks", "SAT-3", direction="inward")
 
+    response = client.get("/items/push-review")
+
+    diff_start = response.text.index("<summary>SAT-1 — Summary for SAT-1</summary>")
+    diff_section = response.text[diff_start : diff_start + 1500]
+    assert "<strong>Links:</strong>" in diff_section
+    assert 'New link: SAT-1 Duplicate &rarr; <a href="/items/SAT-2">SAT-2</a> &mdash; Summary for SAT-2' in diff_section
+    # SAT-3 isn't synced in this fixture: the link still renders, just without a title.
+    assert 'New link: <a href="/items/SAT-3">SAT-3</a> Blocks &rarr; SAT-1</li>' in diff_section
 
 
 def test_push_review_page_with_nothing_modified(tmp_path: Path) -> None:

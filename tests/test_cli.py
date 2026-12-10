@@ -60,7 +60,7 @@ def test_shadow_without_subcommand_shows_help_without_requiring_config(tmp_path:
     captured = capsys.readouterr()
     assert code == 0
     assert "Manage local-only Jira changes" in captured.out
-    assert "{set,unset,comment,status-change,diff,report,commit,status,discard,push}" in captured.out
+    assert "{set,unset,comment,link,unlink,status-change,diff,report,commit,status,discard,push}" in captured.out
     assert "missing required configuration" not in captured.err
 
 
@@ -897,7 +897,25 @@ def test_shadow_status_change_sets_resolution(tmp_path: Path) -> None:
     assert shadow["statusChange"] == {"resolution": "Duplicate"}
 
 
+def test_shadow_link_and_unlink_stage_links(tmp_path: Path, capsys) -> None:
+    jira_dir = tmp_path / "jira"
+    write_json(jira_dir / "components/helm-chart/SAT-2/issue.json", {"key": "SAT-2", "fields": {}})
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(f'jira_dir = "{jira_dir}"\n')
+    base = ["--config", str(config_path), "shadow"]
 
+    assert main([*base, "link", "SAT-2", "SAT-1", "--type", "Duplicate"]) == 0
+    assert main([*base, "link", "SAT-2", "SAT-3", "--type", "Blocks", "--inward"]) == 0
+    assert main([*base, "status"]) == 0
+    assert main([*base, "unlink", "SAT-2", "SAT-3", "--type", "Blocks", "--inward"]) == 0
+
+    out = capsys.readouterr().out
+    assert "SAT-2: staged Duplicate link (outward) to SAT-1" in out
+    assert "links=2" in out
+    assert "SAT-2: dropped staged Blocks link (inward) to SAT-3" in out
+    shadow = load_shadow(jira_dir, "SAT-2")
+    assert shadow is not None
+    assert shadow["links"] == [{"type": "Duplicate", "direction": "outward", "key": "SAT-1", "state": "working"}]
 
 
 def test_view_reads_default_component_and_filter_from_config(tmp_path: Path, monkeypatch) -> None:
