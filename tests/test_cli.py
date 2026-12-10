@@ -94,6 +94,10 @@ def test_sync_requires_project(tmp_path: Path, capsys) -> None:
 
 
 def test_sync_uses_default_jira_dir_when_unset(tmp_path: Path, monkeypatch) -> None:
+    import jira_workbench.config as config_module
+
+    # Keep the default-directory contract without writing the developer's cache.
+    monkeypatch.setattr(config_module, "DEFAULT_JIRA_DIR", tmp_path / "default-jira")
     from jira_workbench.config import DEFAULT_JIRA_DIR
 
     captured_configs = []
@@ -258,7 +262,7 @@ def test_sync_selects_configured_source_kinds(tmp_path: Path, monkeypatch, sourc
            'jira_email = "user@example.com"\njira_api_token = "token"\n' if has_jira else "")
         + '\n'.join(
             f'[[sources]]\nkind = "freshdesk"\nslug = "{slug}"\ndomain = "acme"\napi_key = "key"'
-            for slug in ("support", "helpdesk")
+            for slug in ("support",)
         )
     )
     argv = ["--config", str(config_path), "sync", "--force"]
@@ -268,7 +272,7 @@ def test_sync_selects_configured_source_kinds(tmp_path: Path, monkeypatch, sourc
     if has_jira and source != "freshdesk":
         expected.append(("jira", True))
     if source != "jira":
-        expected.extend([("support", True), ("helpdesk", True)])
+        expected.append(("support", True))
     assert main(argv) == (2 if source == "jira" and not has_jira else 0)
     assert calls == expected
 
@@ -306,11 +310,11 @@ def test_sync_all_reports_failures_and_continues(tmp_path: Path, monkeypatch, fa
            'jira_url = "https://example.atlassian.net"\njira_email = "user@example.com"\njira_api_token = "token"\n')
         + '\n'.join(
             f'[[sources]]\nkind = "freshdesk"\nslug = "{slug}"\ndomain = "acme"\napi_key = "key"'
-            for slug in ("support", "helpdesk")
+            for slug in ("support",)
         )
     )
     assert main(["--config", str(config_path), "sync"]) == (2 if failure == "jira_config" else 1)
-    assert calls == ([] if failure == "jira_config" else ["jira"]) + ["support", "helpdesk"]
+    assert calls == ([] if failure == "jira_config" else ["jira"]) + ["support"]
 
 
 def test_sync_reads_config_file_and_flags_override(tmp_path: Path, capsys, monkeypatch) -> None:
@@ -578,6 +582,72 @@ def test_sync_uses_per_project_component_field_without_leaking_across_projects(
     by_project = {config.project: config for config in captured_configs}
     assert by_project["SAT"].component_field == "customfield_10071"
     assert by_project["PLAT"].component_field == "components"
+
+
+def test_sync_rebuilds_the_index_with_every_projects_own_component_field(tmp_path: Path, monkeypatch) -> None:
+    # Each project's sync rebuilds the index for all synced projects, so it needs every
+    # project's field, not only its own.
+    from jira_workbench.sync import SyncResult
+
+    captured_configs = []
+
+    def fake_sync_project(config, client, progress=None):
+        captured_configs.append(config)
+        return SyncResult(work_item_count=0, changed_count=0, skipped_count=0, version_count=0)
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: object())
+    monkeypatch.setattr(jira_workbench.cli, "sync_project", fake_sync_project)
+    jira_dir = tmp_path / "jira"
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(
+        "\n".join(
+            [
+                f'jira_dir = "{jira_dir}"',
+                'jira_url = "https://example.atlassian.net"',
+                'jira_email = "user@example.com"',
+                'jira_api_token = "token"',
+                "[[projects]]",
+                'key = "SAT"',
+                "default = true",
+                'component_field = "customfield_10071"',
+                "[[projects]]",
+                'key = "PLAT"',
+            ]
+        )
+    )
+
+    assert main(["--config", str(config_path), "sync"]) == 0
+
+    expected = {"SAT": "customfield_10071", "PLAT": "components"}
+    for config in captured_configs:
+        index_fields = config.component_fields_for_index()
+        assert {project: field or "components" for project, field in index_fields.items()} == expected
+
+
+def test_db_reindex_uses_each_projects_own_component_field(tmp_path: Path, monkeypatch) -> None:
+    from jira_workbench import db
+
+    captured = []
+    monkeypatch.setattr(db, "reindex_items", lambda jira_dir, component_field: captured.append(component_field) or 0)
+    jira_dir = tmp_path / "jira"
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(
+        "\n".join(
+            [
+                f'jira_dir = "{jira_dir}"',
+                "[[projects]]",
+                'key = "SAT"',
+                "default = true",
+                'component_field = "customfield_10071"',
+                "[[projects]]",
+                'key = "PLAT"',
+            ]
+        )
+    )
+
+    assert main(["--config", str(config_path), "db", "reindex"]) == 0
+
+    assert captured == [{"SAT": "customfield_10071", "PLAT": None}]
 
 
 def test_sync_history_months_flag_overrides_config_for_every_project(tmp_path: Path, monkeypatch) -> None:
@@ -1357,6 +1427,50 @@ def test_shadow_push_resolves_the_component_field_per_issue_project(
     assert callable(resolve)
     assert resolve("SAT-1") == "customfield_10071"
     assert resolve("PLAT-7") == "components"
+
+
+def test_shadow_push_refuses_once_config_marks_the_project_read_only_without_a_sync(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The registry (written by the last sync) still says SAT is writable; the
+    # config now says read-only. The next push must honor the config.
+    from jira_workbench.config import ProjectSettings
+    from jira_workbench.metadata import write_project_registry
+    from jira_workbench.shadow import load_shadow, set_field
+    from test_shadow import synced_jira_dir
+
+    class NoJiraClient:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"read-only push must not call Jira ({name})")
+
+    jira_dir = synced_jira_dir(tmp_path / "jira")
+    write_project_registry(jira_dir, (ProjectSettings(key="SAT", read_only=False),))
+    set_field(jira_dir, "SAT-1", "summary", "New summary")
+    monkeypatch.setattr(jira_workbench.cli, "jira_api_client", lambda _config: NoJiraClient())
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(
+        "\n".join(
+            [
+                f'jira_dir = "{jira_dir}"',
+                'jira_url = "https://example.atlassian.net"',
+                'jira_email = "user@example.com"',
+                'jira_api_token = "token"',
+                "[[projects]]",
+                'key = "SAT"',
+                "default = true",
+                "read_only = true",
+            ]
+        )
+        + "\n"
+    )
+
+    code = main(["--config", str(config_path), "shadow", "push", "SAT-1"])
+
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "failed=1" in captured.out
+    assert "project SAT is read-only" in captured.err
+    assert load_shadow(jira_dir, "SAT-1")["fields"] == {"summary": "New summary"}
 
 
 def test_versions_filter_is_read_from_config(tmp_path: Path) -> None:

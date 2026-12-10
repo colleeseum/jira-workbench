@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
+
+import requests
 
 
 class JiraSyncClient(Protocol):
@@ -49,6 +51,13 @@ ISSUE_KEY_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+")
 
 Progress = Callable[[str], None]
 
+# Either one component field applied to every issue (the legacy, single-project
+# shape) or a per-project mapping (project key -> that project's component field,
+# None meaning Jira's native `components`). Projects can configure different
+# fields, so anything that derives components for issues of several projects
+# (an index rebuild walks every synced project) needs the mapping.
+ComponentFields = str | Mapping[str, str | None] | None
+
 
 @dataclass(frozen=True)
 class SyncConfig:
@@ -64,6 +73,17 @@ class SyncConfig:
     # Issues that age out (or that a newly-added cutoff excludes) are simply
     # left alone on disk, not deleted -- see build_index_jql.
     history_months: int | None = None
+    # Every configured project's component field (project key -> field), used
+    # when rebuilding the index: the rebuild covers all synced projects, not
+    # only `project`. `component_field` still wins for `project` itself.
+    # None keeps the legacy behaviour of applying `component_field` to every
+    # issue.
+    index_component_fields: Mapping[str, str | None] | None = None
+
+    def component_fields_for_index(self) -> ComponentFields:
+        if self.index_component_fields is None:
+            return self.component_field
+        return {**self.index_component_fields, self.project: self.component_field}
 
 
 @dataclass(frozen=True)
@@ -193,6 +213,16 @@ def issue_project_key(issue: dict[str, Any]) -> str | None:
     return None
 
 
+def resolve_component_field(component_fields: ComponentFields, project_key: str | None) -> str | None:
+    """The component field for an issue of `project_key`. A plain field (or None)
+    applies to every project; a mapping resolves per project, and a project missing
+    from it uses Jira's native field (None), matching
+    WorkbenchConfig.effective_component_field for unconfigured projects."""
+    if component_fields is None or isinstance(component_fields, str):
+        return component_fields
+    return component_fields.get(project_key or "")
+
+
 def status_category_key(status: Any) -> str | None:
     """Jira's real status classification (statusCategory.key: "new" /
     "indeterminate" / "done"), not the display name -- a project's
@@ -286,7 +316,8 @@ def detect_deleted_issues(
     client: JiraSyncClient,
     fresh_keys: set[str],
 ) -> tuple[list[str], list[str]]:
-    """Finds locally-synced issues that no longer exist in Jira at all.
+    """Finds locally-synced issues Jira no longer returns at all -- deleted,
+    or no longer visible to this account (Jira hides both the same way).
 
     A key indexed locally but missing from `fresh_keys` (this sync's own
     fresh index fetch) isn't necessarily deleted -- it can simply have aged
@@ -313,11 +344,20 @@ def detect_deleted_issues(
 
     still_exists: set[str] = set()
     for batch in _chunked(candidates, 200):
-        jql = f"project={project} AND key in ({', '.join(batch)})"
-        payload = client.enhanced_jql_get_list_of_tickets(jql, fields=["key"])
-        still_exists.update(
-            item.get("key") for item in normalize_work_items(payload) if isinstance(item.get("key"), str)
-        )
+        try:
+            still_exists.update(_keys_jira_still_returns(project, batch, client))
+        except requests.HTTPError:
+            # Jira can reject the whole `key in (...)` query (HTTP 400) when
+            # one listed key no longer exists. Check each key on its own so
+            # one deleted key cannot abort the sync.
+            for key in batch:
+                try:
+                    still_exists.update(_keys_jira_still_returns(project, [key], client))
+                except requests.HTTPError as exc:
+                    if _http_status(exc) not in (400, 404):
+                        # Unknown failure: treat the key as still existing
+                        # rather than moving away a possibly-live issue.
+                        still_exists.add(key)
 
     genuinely_deleted = []
     shadow_protected = []
@@ -330,13 +370,39 @@ def detect_deleted_issues(
     return genuinely_deleted, shadow_protected
 
 
+def _keys_jira_still_returns(project: str, keys: list[str], client: JiraSyncClient) -> set[str]:
+    jql = f"project={project} AND key in ({', '.join(keys)})"
+    payload = client.enhanced_jql_get_list_of_tickets(jql, fields=["key"])
+    return {item["key"] for item in normalize_work_items(payload) if isinstance(item.get("key"), str)}
+
+
+def _http_status(exc: requests.HTTPError) -> int | None:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+TRASH_DIR_NAME = "trash"
+
+
+def trash_dir(jira_dir: Path) -> Path:
+    """Where issues that vanished from Jira are moved instead of deleted.
+    Outside components/, so nothing indexes or lists them."""
+    return jira_dir / TRASH_DIR_NAME
+
+
 def remove_deleted_issues(jira_dir: Path, keys: list[str]) -> list[str]:
-    """Deletes the local directory for each confirmed-deleted key, skipping
-    (never deleting) any that carry a shadow.json -- belt-and-suspenders on
-    top of detect_deleted_issues already excluding shadow-protected keys,
-    in case one appeared between detection and this call. Returns the keys
-    actually removed."""
+    """Moves the local directory of each confirmed-missing key into
+    `<jira_dir>/trash/<KEY>-<UTC timestamp>/` rather than deleting it: Jira
+    hides issues the account can no longer browse (issue security, project
+    permissions) exactly like deleted ones, so absence from a search is not
+    proof of deletion and the data must stay recoverable. Skips any key that
+    carries a shadow.json -- belt-and-suspenders on top of
+    detect_deleted_issues already excluding shadow-protected keys, in case
+    one appeared between detection and this call. Returns the keys actually
+    moved; the next manifest/reindex drops them from the index."""
     components_dir = jira_dir / "components"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     removed = []
     for key in keys:
         existing = find_existing_issue(components_dir, key)
@@ -344,7 +410,13 @@ def remove_deleted_issues(jira_dir: Path, keys: list[str]) -> list[str]:
             continue
         if (existing.parent / "shadow.json").exists():
             continue
-        shutil.rmtree(existing.parent)
+        dest = trash_dir(jira_dir) / f"{key}-{stamp}"
+        suffix = 1
+        while dest.exists():
+            suffix += 1
+            dest = trash_dir(jira_dir) / f"{key}-{stamp}-{suffix}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(existing.parent), str(dest))
         removed.append(key)
     return removed
 
@@ -411,7 +483,7 @@ def issue_summary(component: str, key: str, issue_path: Path, base_dir: Path) ->
 
 
 def build_manifest(
-    jira_dir: Path, component_field: str | None = None, *, dev_status_field: str | None = None
+    jira_dir: Path, component_field: ComponentFields = None, *, dev_status_field: str | None = None
 ) -> dict[str, Any]:
     components_dir = jira_dir / "components"
     items: list[dict[str, Any]] = []
@@ -654,7 +726,10 @@ def sync_project(
     deletable, shadow_protected = detect_deleted_issues(jira_dir, config.project, client, fresh_keys)
     removed = remove_deleted_issues(jira_dir, deletable)
     if progress and removed:
-        progress(f"[4/7] Removed {len(removed)} item(s) deleted in Jira: {', '.join(removed)}")
+        progress(
+            f"[4/7] Moved {len(removed)} item(s) no longer found in Jira to "
+            f"{trash_dir(jira_dir)}: {', '.join(removed)}"
+        )
     if progress and shadow_protected:
         progress(
             f"[4/7] {len(shadow_protected)} item(s) deleted in Jira were kept locally "
@@ -667,7 +742,7 @@ def sync_project(
 
     if progress:
         progress("[6/7] Building manifest...")
-    build_manifest(jira_dir, config.component_field)
+    build_manifest(jira_dir, config.component_fields_for_index())
     board_count = _refresh_boards(jira_dir, config.project, config.component_field, client, progress)
     if progress:
         progress("[7/7] Done.")
