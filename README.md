@@ -561,3 +561,13 @@ git push origin v0.1.0
 ```
 
 The workflow builds the wheel and source distribution, runs tests, smoke-tests the generated wheel, and publishes a GitHub Release.
+
+### Local draft storage
+
+New-issue drafts use `DRAFT-<n>` identities and live in `drafts/` under the
+shared cache. Numbers are never reused after discard. This leaves existing
+synced issue and shadow paths unchanged. Drafts support local field edits,
+commit, status, diff and report; discarding a parent with child drafts is refused.
+
+CLI and web creation entry points are added separately; this layer only stores
+and inspects drafts locally.
