@@ -7619,3 +7619,84 @@ def test_scope_pill_cannot_bypass_read_only_or_issue_project(
     assert result.status_code == 303
     assert result.headers['location'].startswith('/items/SAT-1?')
     assert 'flash_kind=error' in result.headers['location']
+
+
+class BlockingJiraClient(FakeJiraClient):
+    """SAT-1 is blocked by SAT-2 (a Jira "Blocks" link)."""
+
+    def get_issue(self, issue_id_or_key: str, *args: Any, **kwargs: Any) -> Any:
+        issue = super().get_issue(issue_id_or_key, *args, **kwargs)
+        if issue_id_or_key == "SAT-1":
+            issue["fields"]["issuelinks"] = [
+                {
+                    "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+                    "inwardIssue": {"key": "SAT-2", "fields": {"summary": "Summary for SAT-2"}},
+                }
+            ]
+        return issue
+
+
+def _roadmap_client(tmp_path: Path, *, boards: list[dict[str, Any]] | None = None) -> TestClient:
+    from jira_workbench.db import recompute_board_membership
+
+    sync_project(
+        SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path),
+        BlockingJiraClient(),
+        progress=None,
+    )
+    if boards is not None:
+        write_json(tmp_path / "meta/SAT/boards.json", {"project": "SAT", "boards": boards})
+        recompute_board_membership(tmp_path)
+    config = WorkbenchConfig(projects=(ProjectSettings(key="SAT", default=True, component_field="customfield_10071"),))
+    return TestClient(create_app(tmp_path, config))
+
+
+def _roadmap_board(name: str, board_keys: list[str], board_id: int = 32) -> dict[str, Any]:
+    return {
+        "id": board_id,
+        "name": name,
+        "type": "simple",
+        "jql": "project = SAT",
+        "predicate": {"op": "eq", "field": "project", "value": "SAT"},
+        "unsupportedReason": None,
+        "boardKeys": board_keys,
+        "backlogKeys": [],
+    }
+
+
+def test_roadmap_page_orders_by_rank_but_puts_a_blocked_issue_after_its_blocker(tmp_path: Path) -> None:
+    # Rank says SAT-1 first, but SAT-1 is blocked by SAT-2 -- SAT-2 must be #1.
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("SAT board", ["SAT-1", "SAT-2"])])
+
+    response = client.get("/roadmap")
+
+    assert response.status_code == 200
+    text = response.text
+    assert '<a href="/roadmap" class="active">Roadmap</a>' in text
+    assert re.search(r'roadmap-pos">1\.</span>.*?<a href="/items/SAT-2">', text, re.S)
+    assert re.search(r'roadmap-pos">2\.</span>.*?<a href="/items/SAT-1">', text, re.S)
+    assert 'blocked by <a href="/items/SAT-2"' in text
+    # SAT-1's parent SAT-100 isn't synced: shown as a context group header from the
+    # child's own epicSummary.
+    assert "Feature Epic" in text
+    assert "(not on this roadmap)" in text
+
+
+def test_roadmap_page_selects_the_requested_board(tmp_path: Path) -> None:
+    client = _roadmap_client(
+        tmp_path,
+        boards=[_roadmap_board("A board", ["SAT-1"], 1), _roadmap_board("B board", ["SAT-2"], 2)],
+    )
+
+    response = client.get("/roadmap", params={"board": "B board"})
+
+    assert '<option value="B board" selected>' in response.text
+
+
+def test_roadmap_page_without_cached_boards_explains_how_to_get_them(tmp_path: Path) -> None:
+    client = _roadmap_client(tmp_path)
+
+    response = client.get("/roadmap")
+
+    assert response.status_code == 200
+    assert "jira-wb meta refresh --boards" in response.text

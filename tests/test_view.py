@@ -18,6 +18,7 @@ from jira_workbench.view import (
     archived_version_names,
     assignee_first_name_map,
     avatar_url,
+    blocked_by_keys,
     comment_body_text,
     comments_text,
     component_counts,
@@ -820,6 +821,24 @@ def test_issue_link_groups_handles_outward_inward_and_grouping() -> None:
         ("blocks", ["SAT-900"]),
         ("is blocked by", ["SAT-100", "SAT-200"]),
     ]
+
+
+def test_blocked_by_keys_reads_only_inward_blocks_links() -> None:
+    blocks = {"name": "Blocks", "outward": "blocks", "inward": "is blocked by"}
+    fields = {
+        "issuelinks": [
+            {"type": blocks, "inwardIssue": {"key": "SAT-100"}},
+            {"type": blocks, "outwardIssue": {"key": "SAT-900"}},  # this issue blocks SAT-900
+            {"type": {"name": "Relates", "inward": "relates to"}, "inwardIssue": {"key": "SAT-300"}},
+            # A renamed type still counts by its inward phrase.
+            {"type": {"name": "Dependency", "inward": "is blocked by"}, "inwardIssue": {"key": "SAT-200"}},
+            {"type": blocks, "inwardIssue": {"key": "SAT-100"}},  # duplicate
+            "not-a-dict",
+        ]
+    }
+
+    assert blocked_by_keys(fields) == ["SAT-100", "SAT-200"]
+    assert blocked_by_keys({}) == []
 
 
 def test_issue_link_groups_empty_when_no_links() -> None:

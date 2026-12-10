@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+from typing import Any
+
+from jira_workbench.roadmap import Blocker, board_rank_order, build_roadmap, work_order
+
+BOARD = "Team board"
+
+
+def _item(
+    key: str,
+    *,
+    scope: str = "active",
+    blocked_by: list[str] | None = None,
+    parent: str = "",
+    type_: str = "Task",
+    done: bool = False,
+    on_board: bool = True,
+    source: str = "jira",
+) -> dict[str, Any]:
+    return {
+        "key": key,
+        "summary": f"Summary {key}",
+        "type": type_,
+        "status": "Done" if done else "To Do",
+        "statusCategory": "done" if done else "new",
+        "epic": parent,
+        "boards": [BOARD] if on_board else [],
+        "boardStatus": {BOARD: scope} if on_board else {},
+        "blockedBy": blocked_by or [],
+        "source": source,
+    }
+
+
+def _board(active: list[str], backlog: list[str] | None = None) -> dict[str, Any]:
+    return {"id": 1, "name": BOARD, "kind": "jira", "boardKeys": active, "backlogKeys": backlog or []}
+
+
+def _keys(items: list[dict[str, Any]]) -> list[str]:
+    return [item["key"] for item in items]
+
+
+def _flatten(roadmap) -> list[tuple[int, str, int | None]]:
+    rows: list[tuple[int, str, int | None]] = []
+
+    def walk(nodes, depth: int) -> None:
+        for node in nodes:
+            rows.append((depth, node.key, node.position))
+            walk(node.children, depth + 1)
+
+    walk(roadmap.roots, 0)
+    return rows
+
+
+def test_board_rank_order_puts_active_before_backlog_and_unranked_last_by_key() -> None:
+    items = [
+        _item("SAT-5", scope="backlog"),
+        _item("SAT-10"),  # on the board but not in the cached rank yet
+        _item("SAT-3"),
+        _item("SAT-4", scope="backlog"),
+        _item("SAT-9"),  # unranked too: SAT-9 sorts before SAT-10 by key number
+        _item("SAT-7", on_board=False),
+        _item("SAT-8", source="freshdesk"),
+        _item("SAT-1"),
+    ]
+
+    ordered = board_rank_order(items, _board(["SAT-3", "SAT-1"], ["SAT-4", "SAT-5"]))
+
+    assert _keys(ordered) == ["SAT-3", "SAT-1", "SAT-9", "SAT-10", "SAT-4", "SAT-5"]
+
+
+def test_work_order_moves_an_issue_after_its_open_blocker_and_keeps_rank_otherwise() -> None:
+    ranked = [_item("A", blocked_by=["C"]), _item("B"), _item("C"), _item("D")]
+
+    ordered, cycle = work_order(ranked, {item["key"]: item for item in ranked})
+
+    assert _keys(ordered) == ["B", "C", "A", "D"]
+    assert cycle == set()
+
+
+def test_work_order_ignores_done_and_off_list_blockers() -> None:
+    done_blocker = _item("DONE", done=True)
+    ranked = [_item("A", blocked_by=["DONE", "ELSEWHERE"]), done_blocker, _item("B")]
+    by_key = {item["key"]: item for item in ranked} | {"ELSEWHERE": _item("ELSEWHERE", on_board=False)}
+
+    ordered, _ = work_order(ranked, by_key)
+
+    assert _keys(ordered) == ["A", "DONE", "B"]
+
+
+def test_work_order_breaks_a_blocking_cycle_in_rank_order() -> None:
+    ranked = [_item("A", blocked_by=["B"]), _item("B", blocked_by=["A"]), _item("C")]
+
+    ordered, cycle = work_order(ranked, {item["key"]: item for item in ranked})
+
+    assert _keys(ordered) == ["C", "A", "B"]
+    assert cycle == {"A"}
+
+
+def test_build_roadmap_groups_under_epics_numbers_work_items_and_orders_groups_by_first_item() -> None:
+    items = [
+        _item("E1", type_="Epic"),
+        _item("E2", type_="Epic", on_board=False),  # parent only: context node
+        _item("S1", parent="E1"),
+        _item("S2", parent="E2"),
+        _item("S3", parent="E1"),
+        _item("T1"),
+    ]
+
+    roadmap = build_roadmap(items, _board(["E1", "S2", "T1", "S1", "S3"]))
+
+    assert _flatten(roadmap) == [
+        (0, "E2", None),
+        (1, "S2", 1),
+        (0, "T1", 2),
+        (0, "E1", None),
+        (1, "S1", 3),
+        (1, "S3", 4),
+    ]
+    assert roadmap.count == 4
+    assert roadmap.roots[0].context is True
+    assert roadmap.roots[2].context is False
+
+
+def test_build_roadmap_uses_the_items_epic_summary_for_an_unsynced_parent() -> None:
+    child = _item("S1", parent="SAT-100") | {"epicSummary": "Feature Epic"}
+
+    roadmap = build_roadmap([child], _board(["S1"]))
+
+    parent = roadmap.roots[0]
+    assert (parent.key, parent.item["summary"], parent.context) == ("SAT-100", "Feature Epic", True)
+    assert [node.key for node in parent.children] == ["S1"]
+
+
+def test_build_roadmap_hides_done_unless_asked_and_reports_open_blockers() -> None:
+    items = [
+        _item("A", blocked_by=["B", "GONE", "OLD"]),
+        _item("B"),
+        _item("OLD", done=True),
+        _item("C", done=True),
+    ]
+
+    hidden = build_roadmap(items, _board(["A", "B", "C", "OLD"]))
+    shown = build_roadmap(items, _board(["A", "B", "C", "OLD"]), include_done=True)
+
+    assert [key for _, key, _ in _flatten(hidden)] == ["B", "A"]
+    assert [key for _, key, _ in _flatten(shown)] == ["B", "A", "C", "OLD"]
+    node_a = next(node for node in hidden.roots if node.key == "A")
+    assert node_a.blockers == [Blocker(key="B", status="To Do", summary="Summary B"), Blocker(key="GONE", status=None)]
+
+
+def test_build_roadmap_flags_cycle_members() -> None:
+    items = [_item("A", blocked_by=["B"]), _item("B", blocked_by=["A"])]
+
+    roadmap = build_roadmap(items, _board(["A", "B"]))
+
+    assert {node.key: node.in_cycle for node in roadmap.roots} == {"A": True, "B": False}
+
+
+def test_build_roadmap_survives_a_parent_loop() -> None:
+    items = [_item("A", parent="B"), _item("B", parent="A")]
+
+    roadmap = build_roadmap(items, _board(["A", "B"]))
+
+    assert sorted(key for _, key, _ in _flatten(roadmap)) == ["A", "B"]

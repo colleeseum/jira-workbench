@@ -11,7 +11,7 @@ Jira Workbench talks to Jira exclusively through the REST API (via `atlassian-py
 - Per-work-item `issue.json`, `comments.json`, `attachments.json`, and `sync.json`
 - Local shadow edits for fields and comments before pushing to Jira
 - Generated `manifest.json` for fast browsing and search
-- Local read-only web UI via `jira-wb serve`
+- Local web UI via `jira-wb serve`, including a lightweight work-order Roadmap
 - Jira project metadata admin commands through `atlassian-python-api`
 
 ## Requirements
@@ -294,6 +294,28 @@ Items list stay directly under their visible parent, including across swimlanes.
 
 With a Jira board selected and Scope set to **(any scope)**, each row has a Scope
 control for Active or Backlog. Changing it moves the issue in Jira immediately.
+
+### Roadmap
+
+The **Roadmap** page (`/roadmap`) is a read-only, lightweight answer to "what
+do I work on next?" for one cached Jira board. It is not Jira's timeline
+roadmap. It shows:
+
+- The board's open issues in Jira rank order, Active section before Backlog.
+  This is the same order as the Items list's board sections.
+- Each issue placed after any open issue on the board that blocks it, from
+  Jira "Blocks" links. Blockers that aren't on the board are listed on the row
+  but don't move it. Issues caught in a blocking cycle keep their rank order
+  and are flagged.
+- A parent → children tree (Epic → Story → Subtask). Every non-epic issue is
+  numbered by its place in that order. A parent that isn't on the board, such
+  as an epic tracked elsewhere, appears dimmed as a group header.
+
+Pick the board from the page (it defaults to `[view].board`). Tick **Show
+done** to include finished issues. The rank comes from the cached board data,
+so run `jira-wb meta refresh --boards` to pick up re-ranking done in Jira.
+Blocker links are read at sync time. A cache synced before this feature
+existed shows no blockers until the next `jira-wb sync` or `jira-wb db reindex`.
 
 To keep the cache fresh while the server runs, add `--watch` (or set
 `watch = true` under `[serve]`):
