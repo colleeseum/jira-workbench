@@ -57,14 +57,22 @@ def _parse_iso(value: object) -> float | None:
 def retry_after_seconds(exc: BaseException) -> float | None:
     """A rate-limited (HTTP 429) response's Retry-After, if the exception
     carries one (requests.HTTPError, which atlassian-python-api raises)."""
-    response = getattr(exc, "response", None)
-    if response is None or getattr(response, "status_code", None) != 429:
-        return None
-    value = (getattr(response, "headers", None) or {}).get("Retry-After")
-    try:
-        return max(1.0, float(value)) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    seen: set[int] = set()
+    while id(exc) not in seen:
+        seen.add(id(exc))
+        response = getattr(exc, "response", None)
+        if response is not None and getattr(response, "status_code", None) == 429:
+            value = (getattr(response, "headers", None) or {}).get("Retry-After")
+            try:
+                seconds = float(value)
+                return max(1.0, seconds) if math.isfinite(seconds) else None
+            except (TypeError, ValueError):
+                return None
+        cause = exc.__cause__
+        if cause is None:
+            return None
+        exc = cause
+    return None
 
 
 class BackgroundSync:

@@ -2376,3 +2376,20 @@ def test_serve_rejects_nonpositive_refresh_interval(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(jira_workbench.cli, 'serve', lambda *args, **kwargs: pytest.fail('server started'))
     assert main(['--config', str(config_path), 'serve', '--jira-dir', str(tmp_path / 'data'),
                  '--watch', '--refresh-interval', interval]) == 2
+
+
+def test_background_full_refresh_preserves_retry_after_when_all_projects_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jira_workbench.watch import retry_after_seconds
+    class Response:
+        status_code = 429
+        headers = {'Retry-After': '900'}
+    class Limited(Exception):
+        response = Response()
+    def full(*args: object, **kwargs: object) -> object:
+        raise Limited('rate limited')
+    syncer = _watch_syncer(tmp_path, monkeypatch, full)
+    with pytest.raises(RuntimeError) as caught:
+        syncer._full()
+    assert retry_after_seconds(caught.value) == 900

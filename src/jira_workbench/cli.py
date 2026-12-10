@@ -72,7 +72,7 @@ from .shadow import (
     shadow_status,
     unset_field,
 )
-from .watch import BackgroundSync
+from .watch import BackgroundSync, retry_after_seconds
 from .sync import ComponentFields, QuickSyncProject, SyncConfig, SyncError, SyncLockBusy, quick_sync, sync_lock, sync_project
 from .view import SWIMLANE_MODES, ViewError, detailed_shadow_report_lines, format_components, format_work_item
 
@@ -537,6 +537,7 @@ def build_background_sync(
     def full() -> int:
         changed = 0
         errors = []
+        failures: list[Exception] = []
         for key in project_keys:
             try:
                 api_project, client = client_for(key)
@@ -553,6 +554,7 @@ def build_background_sync(
                 )
             except Exception as exc:  # noqa: BLE001 -- other projects still sync; reported below
                 errors.append(f"{key}: {exc}")
+                failures.append(exc)
                 continue
             changed += result.changed_count + len(result.deleted_keys)
         write_project_registry(jira_dir, config.resolved_projects())
@@ -560,7 +562,8 @@ def build_background_sync(
         # project that always fails (e.g. lost permission) must not stall
         # the others' refresh.
         if errors and len(errors) == len(project_keys):
-            raise RuntimeError("; ".join(errors))
+            cause = max(failures, key=lambda exc: retry_after_seconds(exc) or 0)
+            raise RuntimeError("; ".join(errors)) from cause
         for error in errors:
             print(f"background sync: {error}", file=sys.stderr)
         return changed
