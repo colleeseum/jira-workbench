@@ -572,6 +572,11 @@ def build_background_sync(
         interval=refresh_interval or config.serve_refresh_interval or 300,
         full_interval=config.serve_full_refresh_interval or 3600,
         idle_after=config.serve_idle_pause or 900,
+        scope={
+            "url": config.jira_url, "email": config.jira_email,
+            "projects": [{"project": key, "componentField": component_field_for(key),
+                          "historyMonths": config.effective_history_months(key)} for key in project_keys],
+        },
     )
 
 
@@ -723,6 +728,9 @@ def main(argv: list[str] | None = None) -> int:
         return run_sync_command(args, config)
 
     if args.command == "serve":
+        if args.refresh_interval is not None and args.refresh_interval <= 0:
+            print("error: --refresh-interval must be a positive integer", file=sys.stderr)
+            return 2
         jira_dir = resolve_jira_dir(args.jira_dir, config.jira_dir)
         host = choose(args.host, config.host)
         port = choose(args.port, config.port)

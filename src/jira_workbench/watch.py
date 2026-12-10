@@ -15,12 +15,15 @@ Load controls: ticks pause entirely once the UI has had no requests for
 `idle_after` seconds (the status poll doesn't count) and resume on the next
 real request; a tick is skipped while another process holds the sync lock;
 failures back off exponentially (honoring a 429's Retry-After) up to 30
-minutes; every delay is jittered +-10%.
+minutes; normal delays are jittered +-10%; rate-limit delays never fall below Retry-After.
 """
 
 from __future__ import annotations
 
 import math
+import json
+import os
+import tempfile
 import random
 import threading
 import time
@@ -29,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .sync import SyncLockBusy, read_json, sync_lock, write_json
+from .sync import SyncLockBusy, read_json, sync_lock
 
 MAX_BACKOFF_SECONDS = 1800
 LOCK_RETRY_SECONDS = 30
@@ -76,8 +79,12 @@ class BackgroundSync:
         idle_after: float = 900,
         now: Callable[[], float] = time.time,
         jitter: Callable[[float], float] | None = None,
+        scope: object = None,
     ) -> None:
         """quick(since_minutes) and full() each return how many items changed."""
+        if any(not math.isfinite(value) or value <= 0 for value in (interval, full_interval, idle_after)):
+            raise ValueError("refresh intervals and idle timeout must be positive finite numbers")
+        self._scope = scope
         self.jira_dir = jira_dir
         self._quick = quick
         self._full = full
@@ -91,8 +98,13 @@ class BackgroundSync:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
-        state = read_json(self._state_path()) if self._state_path().exists() else None
+        try:
+            state = read_json(self._state_path()) if self._state_path().exists() else None
+        except (OSError, ValueError):
+            state = None
         state = state if isinstance(state, dict) else {}
+        if scope is not None and state.get("scope") != scope:
+            state = {}
         self.last_check_at = _parse_iso(state.get("lastCheckAt"))
         self.last_full_at = _parse_iso(state.get("lastFullAt"))
         self.last_activity = now()
@@ -106,9 +118,10 @@ class BackgroundSync:
 
     def touch(self) -> None:
         """Record UI activity; wakes a paused loop immediately."""
-        self.last_activity = self._now()
-        if self.state == "paused":
-            self._wake.set()
+        with self._lock:
+            self.last_activity = self._now()
+            if self.state == "paused":
+                self._wake.set()
 
     def start(self) -> None:
         if self._thread is None:
@@ -139,9 +152,10 @@ class BackgroundSync:
         """Runs at most one refresh; returns seconds until the next tick, or
         None to sleep until touch() wakes it."""
         now = self._now()
-        if now - self.last_activity > self.idle_after:
-            self.state = "paused"
-            return None
+        with self._lock:
+            if now - self.last_activity > self.idle_after:
+                self.state = "paused"
+                return None
         try:
             with sync_lock(self.jira_dir, blocking=False):
                 self.state = "running"
@@ -170,8 +184,8 @@ class BackgroundSync:
             self.state = "backoff"
             delay = retry_after_seconds(exc)
             if delay is None:
-                delay = min(self.interval * (2**self.failures), MAX_BACKOFF_SECONDS)
-            return self._jitter(delay)
+                delay = min(self.interval * (2**min(self.failures, 32)), MAX_BACKOFF_SECONDS)
+            return max(delay, self._jitter(delay)) if retry_after_seconds(exc) is not None else self._jitter(delay)
         with self._lock:
             self.changes_total += max(0, int(changed or 0))
         self.failures = 0
@@ -192,7 +206,13 @@ class BackgroundSync:
 
     def _save_state(self) -> None:
         self._state_path().parent.mkdir(parents=True, exist_ok=True)
-        write_json(
-            self._state_path(),
-            {"lastCheckAt": _iso(self.last_check_at), "lastFullAt": _iso(self.last_full_at)},
-        )
+        payload = {"lastCheckAt": _iso(self.last_check_at), "lastFullAt": _iso(self.last_full_at), "scope": self._scope}
+        temporary: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self._state_path().parent, delete=False) as handle:
+                temporary = handle.name
+                json.dump(payload, handle)
+            os.replace(temporary, self._state_path())
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)

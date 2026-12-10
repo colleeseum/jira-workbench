@@ -2367,3 +2367,12 @@ def test_sync_summary_reports_metadata_counts(
     out = capsys.readouterr().out
     assert "2 versions cached, 9 assignees, 3 boards)" in out
     assert "components" not in out  # skipped refresh -> no count shown
+
+
+@pytest.mark.parametrize('interval', ['-1', '0'])
+def test_serve_rejects_nonpositive_refresh_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: str) -> None:
+    config_path = tmp_path / 'config.toml'
+    config_path.write_text('[serve]\nhost="127.0.0.1"\nport=8765\n')
+    monkeypatch.setattr(jira_workbench.cli, 'serve', lambda *args, **kwargs: pytest.fail('server started'))
+    assert main(['--config', str(config_path), 'serve', '--jira-dir', str(tmp_path / 'data'),
+                 '--watch', '--refresh-interval', interval]) == 2
