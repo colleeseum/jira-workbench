@@ -140,6 +140,19 @@ class WorkbenchConfig:
             return None
         return self.component_field
 
+    def component_fields_by_project(self) -> dict[str, str | None]:
+        """Every configured project's own component field (None meaning Jira's
+        native `components`), for code that derives components for issues of
+        several projects at once -- an index rebuild covers every synced project,
+        so a single field would be wrong for all but one of them."""
+        return {project.key: self.effective_component_field(project.key) for project in self.resolved_projects()}
+
+    def component_field_for_issue(self, issue_key: str) -> str:
+        """The component field of the project an issue key belongs to (a Jira issue key is always
+        `<PROJECT>-<number>`), defaulting to Jira's native `components` field."""
+        project_key = issue_key.rsplit("-", 1)[0] if "-" in issue_key else None
+        return self.effective_component_field(project_key) or "components"
+
     def effective_history_months(self, project_key: str | None) -> int | None:
         """How many months of statusCategory=Done history to sync for this
         project -- None means unbounded (sync everything, today's default).
@@ -200,7 +213,7 @@ def load_config(path: Path) -> WorkbenchConfig:
     if not isinstance(issue, dict):
         raise ConfigError(f"invalid config file {expanded}: [issue] must be a table")
 
-    return WorkbenchConfig(
+    config = WorkbenchConfig(
         project=optional_string(data, "project", expanded),
         component_field=optional_string(data, "component_field", expanded),
         jira_dir=optional_string(data, "jira_dir", expanded),
@@ -234,6 +247,30 @@ def load_config(path: Path) -> WorkbenchConfig:
         serve_full_refresh_interval=optional_positive_int(serve, "full_refresh_interval", expanded),
         serve_idle_pause=optional_positive_int(serve, "idle_pause", expanded),
     )
+    reject_freshdesk_key_collision(config, expanded)
+    return config
+
+
+def reject_freshdesk_key_collision(config: WorkbenchConfig, path: Path) -> None:
+    """A Jira project keyed FD would produce issue keys such as FD-123 that are identical to a
+    Freshdesk ticket's key, so the item list, detail pages and API could not tell them apart."""
+    if not config.freshdesk_sources:
+        return
+    keys = [config.project or ""] + [project.key for project in config.projects]
+    if any(key.strip().upper() == FRESHDESK_KEY_PREFIX for key in keys):
+        raise ConfigError(
+            f"invalid config file {path}: Jira project key {FRESHDESK_KEY_PREFIX!r} conflicts with "
+            f"Freshdesk ticket keys ({FRESHDESK_KEY_PREFIX}-<id>) while a Freshdesk source is configured"
+        )
+
+
+# Slugs the local index already uses for its own sources (db.DEFAULT_SOURCE_SLUG). A Freshdesk
+# source sharing one would take over that source's rows, and each reindex would delete the other's
+# items.
+RESERVED_SOURCE_SLUGS = frozenset({"jira"})
+
+# Freshdesk tickets are indexed and served as FD-<id> (freshdesk.ticket_key).
+FRESHDESK_KEY_PREFIX = "FD"
 
 
 def parse_projects(value: Any, path: Path) -> tuple[ProjectSettings, ...]:
@@ -285,14 +322,24 @@ def parse_freshdesk_sources(value: Any, path: Path) -> tuple[FreshdeskSettings, 
     an unrecognized kind raises rather than being silently ignored, since a
     typo'd kind would otherwise look like a working config with a source
     that just never syncs anything. `slug` defaults to `kind` (today that
-    means "freshdesk"), which is enough until a second Freshdesk account
-    is ever configured side by side."""
+    means "freshdesk").
+
+    At most one Freshdesk source is accepted: every Freshdesk source shares
+    the `jira_dir/freshdesk/` cache (sync cursor, tickets, agents, groups)
+    and its tickets are keyed `FD-<id>` without the slug, so two accounts
+    would overwrite each other's cursor and collide on ticket keys.
+    Per-source storage and keys are future work (issue #60)."""
     if value is None:
         return ()
     if not isinstance(value, list):
         raise ConfigError(f"invalid config file {path}: [[sources]] must be an array of tables")
+    if len(value) > 1:
+        raise ConfigError(
+            f"invalid config file {path}: only one [[sources]] Freshdesk entry is supported "
+            f"(got {len(value)}); multiple Freshdesk accounts would share one freshdesk/ cache "
+            "and collide on FD-<id> ticket keys"
+        )
     sources = []
-    seen_slugs: set[str] = set()
     for entry in value:
         if not isinstance(entry, dict):
             raise ConfigError(f"invalid config file {path}: each [[sources]] entry must be a table")
@@ -309,9 +356,8 @@ def parse_freshdesk_sources(value: Any, path: Path) -> tuple[FreshdeskSettings, 
         api_key = optional_string(entry, "api_key", path)
         if not api_key:
             raise ConfigError(f"invalid config file {path}: sources entry {slug!r} needs a non-empty api_key")
-        if slug in seen_slugs:
-            raise ConfigError(f"invalid config file {path}: duplicate sources slug {slug!r}")
-        seen_slugs.add(slug)
+        if slug in RESERVED_SOURCE_SLUGS:
+            raise ConfigError(f"invalid config file {path}: sources slug {slug!r} is reserved for Jira")
         sources.append(FreshdeskSettings(slug=slug, domain=domain, api_key=api_key))
     return tuple(sources)
 

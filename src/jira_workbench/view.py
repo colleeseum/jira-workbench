@@ -25,11 +25,13 @@ from .metadata import (
 from .shadow import load_shadow, render_diff
 from .sync import (
     FALLBACK_DONE_STATUS_NAMES,
+    ComponentFields,
     find_existing_issue,
     issue_key_sort_key,
     issue_path_sort_key,
     issue_project_key,
     read_json,
+    resolve_component_field,
     status_category_key,
 )
 
@@ -597,10 +599,6 @@ def swimlane_sort_key(
     return (none_rank, lane.lower(), *sort_tail, issue_key_sort_key(display_name(item.get("key"))))
 
 
-def is_epic_item(item: dict[str, Any]) -> bool:
-    return display_name(item.get("type")).strip().lower() == "epic"
-
-
 def is_subtask_item(item: dict[str, Any]) -> bool:
     """Jira's own sub-task flag when the index recorded it; otherwise (a row
     indexed before the flag existed) the conventional type name, "Sub-task"
@@ -636,6 +634,51 @@ def group_subtasks_under_parents(
         result.append((item, None))
         result.extend((sub, item) for sub in subtasks_by_parent.get(key, []))
     return result
+
+
+# Explicit hex, not bare ANSI color names ("blue", "purple", ...) -- those are
+# ColorType.STANDARD in Rich, meaning the actual rendered color depends on the
+# terminal's own (often themed/remapped) ANSI palette rather than a fixed RGB
+# value. Confirmed live: Rich's "blue" resolves to ColorType.STANDARD number=4,
+# exactly the ANSI slot many dark terminal themes retint toward violet/indigo
+# -- hex values render identically in every terminal regardless of its color
+# scheme, the same way Textual's own chrome (e.g. the footer) already does
+# via its theme system.
+TYPE_ICON_COLORS = {
+    "purple": "#a855f7",
+    "green": "#22c55e",
+    "blue": "#3b82f6",
+    "red": "#ef4444",
+    "cyan": "#06b6d4",
+}
+
+TYPE_ICONS: dict[str, tuple[str, str]] = {
+    "epic": ("◆", TYPE_ICON_COLORS["purple"]),  # diamond
+    "story": ("●", TYPE_ICON_COLORS["green"]),  # circle
+    "task": ("■", TYPE_ICON_COLORS["blue"]),  # square
+    "bug": ("▲", TYPE_ICON_COLORS["red"]),  # triangle
+    "sub-task": ("▪", TYPE_ICON_COLORS["cyan"]),  # small square
+    "subtask": ("▪", TYPE_ICON_COLORS["cyan"]),
+}
+DEFAULT_TYPE_ICON: tuple[str, str] = ("○", "dim")  # white circle; "dim" is a style attribute, not an ANSI color
+
+# Nerd Font v3 codepoints (verified against the project's own glyphnames.json,
+# not guessed from memory -- these are easy to misremember and a wrong
+# codepoint just renders as a broken glyph). Opt-in only; see type_icon().
+NERD_FONT_TYPE_ICONS: dict[str, tuple[str, str]] = {
+    "epic": ("", TYPE_ICON_COLORS["purple"]),  # oct-rocket
+    "story": ("\U000f00c0", TYPE_ICON_COLORS["green"]),  # md-bookmark
+    "task": ("", TYPE_ICON_COLORS["blue"]),  # fa-square_check
+    "bug": ("", TYPE_ICON_COLORS["red"]),  # fa-bug
+    "sub-task": ("\U000f060d", TYPE_ICON_COLORS["cyan"]),  # md-subdirectory_arrow_right
+    "subtask": ("\U000f060d", TYPE_ICON_COLORS["cyan"]),
+}
+DEFAULT_NERD_FONT_TYPE_ICON: tuple[str, str] = ("", "dim")  # oct-dot_fill
+
+
+
+def is_epic_item(item: dict[str, Any]) -> bool:
+    return display_name(item.get("type")).strip().lower() == "epic"
 
 
 # Explicit hex, not bare ANSI color names ("blue", "purple", ...) -- those are
@@ -921,7 +964,7 @@ def _directory_component_hint(path: str | None) -> str | None:
 def _enrich_indexed_item(
     jira_dir: Path,
     indexed: dict[str, Any],
-    component_field: str | None,
+    component_field: ComponentFields,
     *,
     boards: list[dict[str, Any]],
     status_categories: dict[str, str],
@@ -968,7 +1011,7 @@ def _enrich_indexed_item(
 
 
 def load_manifest_items(
-    jira_dir: Path, component_field: str | None = None, *, dev_status_field: str | None = None
+    jira_dir: Path, component_field: ComponentFields = None, *, dev_status_field: str | None = None
 ) -> list[dict[str, Any]]:
     """Reads the SQLite index (already carrying every enrichment field
     `compute_issue_fields` computes, baked in at the last `jira-wb sync`)
@@ -1034,7 +1077,7 @@ def load_manifest_items(
 
 def filtered_manifest_items(
     jira_dir: Path,
-    component_field: str | None = None,
+    component_field: ComponentFields = None,
     *,
     field_filters: dict[str, list[str]] | None = None,
     board: str | None = None,
@@ -1058,10 +1101,35 @@ def filtered_manifest_items(
     instead."""
     from .db import list_items  # deferred: avoid a module-level import cycle with db.py
 
+    enriched_items = effective_indexed_items(
+        jira_dir,
+        list_items(jira_dir, field_filters=field_filters, board=board),
+        component_field,
+        dev_status_field=dev_status_field,
+    )
+    return sorted(
+        enriched_items,
+        key=lambda item: issue_key_sort_key(display_name(item.get("key"))),
+    )
+
+
+def effective_indexed_items(
+    jira_dir: Path,
+    indexed_items: list[dict[str, Any]],
+    component_field: ComponentFields = None,
+    *,
+    dev_status_field: str | None = None,
+) -> list[dict[str, Any]]:
+    """`db.list_items()`-shaped rows finished the way load_manifest_items
+    finishes them (see _enrich_indexed_item): a shadow-bearing row gets its
+    local shadow applied, so its values are the effective ones rather than
+    the un-shadowed values stored in the index."""
+    if not indexed_items:
+        return []
     boards = load_cached_boards(jira_dir)
     status_categories = observed_status_category_map(jira_dir)
     version_names = version_id_to_name_map(jira_dir)
-    enriched_items = [
+    return [
         _enrich_indexed_item(
             jira_dir,
             indexed,
@@ -1071,18 +1139,14 @@ def filtered_manifest_items(
             version_names=version_names,
             dev_status_field=dev_status_field,
         )
-        for indexed in list_items(jira_dir, field_filters=field_filters, board=board)
+        for indexed in indexed_items
     ]
-    return sorted(
-        enriched_items,
-        key=lambda item: issue_key_sort_key(display_name(item.get("key"))),
-    )
 
 
 def compute_issue_fields(
     jira_dir: Path,
     issue: dict[str, Any],
-    component_field: str | None = None,
+    component_field: ComponentFields = None,
     *,
     fallback_component: Any = None,
     status_categories: dict[str, str] | None = None,
@@ -1118,8 +1182,12 @@ def compute_issue_fields(
             status_categories = observed_status_category_map(jira_dir)
         category = status_categories.get(result["status"])
     result["statusCategory"] = category
+    result["isSubtask"] = bool(as_dict(issue_type).get("subtask"))
     result["type"] = display_name(issue_type)
-    result["component"] = hierarchy_component(issue, component_field) or display_name(fallback_component)
+    project = issue_project_key(issue)
+    result["component"] = hierarchy_component(issue, resolve_component_field(component_field, project)) or display_name(
+        fallback_component
+    )
     result["fixVersion"] = fix_version_names[0] if fix_version_names else ""
     # Full multi-value list, alongside the display-only singular
     # "fixVersion" above (kept as-is -- other callers already depend on
@@ -1142,10 +1210,7 @@ def compute_issue_fields(
     result["epicSummary"] = display_name(parent_fields.get("summary"))
     result["statusCategoryChangeDate"] = display_name(fields.get("statuscategorychangedate"))
     result["issueId"] = issue.get("id")
-    # Jira's own issuetype.subtask flag -- the only reliable signal, since a
-    # sub-task type can be renamed or a project can define several.
-    result["isSubtask"] = bool(as_dict(issue_type).get("subtask"))
-    result["project"] = issue_project_key(issue)
+    result["project"] = project
     result["devStatus"] = parse_dev_status_summary(fields.get(dev_status_field or DEV_STATUS_FIELD_DEFAULT))
     result["labels"] = [label for label in as_list(fields.get("labels")) if isinstance(label, str)]
     return result
@@ -1214,7 +1279,7 @@ def attach_board_fields(
 def with_local_index_fields(
     jira_dir: Path,
     item: dict[str, Any],
-    component_field: str | None = None,
+    component_field: ComponentFields = None,
     *,
     boards: list[dict[str, Any]] | None = None,
     status_categories: dict[str, str] | None = None,
@@ -1254,7 +1319,7 @@ def refresh_index_item(
     jira_dir: Path,
     items: list[dict[str, Any]],
     key: str,
-    component_field: str | None = None,
+    component_field: ComponentFields = None,
     *,
     boards: list[dict[str, Any]] | None = None,
     status_categories: dict[str, str] | None = None,
@@ -1639,7 +1704,7 @@ def observed_field_options(jira_dir: Path, field: str, *, include_empty: str | N
     return sorted_options
 
 
-def observed_status_category_map(jira_dir: Path) -> dict[str, str]:
+def observed_status_category_map(jira_dir: Path, project: str | None = None) -> dict[str, str]:
     """Status display name -> Jira's real statusCategory.key ("new"/
     "indeterminate"/"done"), built from every locally synced issue's own
     (never shadow-merged) status. A project's workflow can name its
@@ -1648,16 +1713,20 @@ def observed_status_category_map(jira_dir: Path) -> dict[str, str]:
     locally changed to (shadow-stored as a bare name, with no category of
     its own -- see apply_shadow) still be classified correctly, as long as
     that name has been observed on some synced issue anywhere in this
-    jira_dir."""
+    jira_dir. Pass `project` to classify an issue's status: workflows are
+    per project, so the same name can map to different categories in two
+    projects."""
     from .db import observed_status_categories  # deferred: avoid a module-level import cycle with db.py
 
-    indexed = observed_status_categories(jira_dir)
+    indexed = observed_status_categories(jira_dir, project=project)
     if indexed is not None:
         return indexed
     # Not (yet) in the SQL index -- fall back to scanning every issue.json
     # directly, exactly as before this index existed.
     categories: dict[str, str] = {}
     for issue in local_issues(jira_dir):
+        if project is not None and issue_project_key(issue) != project:
+            continue
         status = as_dict(as_dict(issue.get("fields")).get("status"))
         name = display_name(status.get("name")).strip()
         category = status_category_key(status)

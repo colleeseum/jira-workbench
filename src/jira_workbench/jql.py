@@ -195,33 +195,6 @@ def compile_jql(jql: str, *, component_field_names: list[str]) -> tuple[dict[str
     return tree, None
 
 
-def predicate_scopes_project(predicate: dict[str, Any]) -> bool:
-    """True if this predicate tree already constrains "project" somewhere
-    -- an explicit OR of several `project = X` clauses (a genuine
-    multi-project board) counts as scoped, same as a single one."""
-    op = predicate.get("op")
-    if op == "eq":
-        return predicate.get("field") == "project"
-    if op == "not":
-        return predicate_scopes_project(predicate["clause"])
-    if op in ("and", "or"):
-        return any(predicate_scopes_project(clause) for clause in predicate["clauses"])
-    return False
-
-
-def scope_predicate_to_project(predicate: dict[str, Any], project: str) -> dict[str, Any]:
-    """A Jira board only ever shows issues from its own project, even when
-    its saved filter's JQL doesn't literally say so (a board's filter is
-    already implicitly scoped by Jira itself) -- if the compiled predicate
-    doesn't already reference "project" anywhere, AND in that implicit
-    constraint so evaluate_predicate enforces it too. A no-op if the
-    filter already scopes by project on its own (e.g. a genuine
-    multi-project board's own "project = A OR project = B" clause)."""
-    if predicate_scopes_project(predicate):
-        return predicate
-    return {"op": "and", "clauses": [{"op": "eq", "field": "project", "value": project}, predicate]}
-
-
 def evaluate_predicate(
     predicate: dict[str, Any], *, component: str | None, labels: list[str], project: str | None = None
 ) -> bool:
@@ -239,6 +212,11 @@ def evaluate_predicate(
             for clause in predicate["clauses"]
         )
     if op == "not":
+        # The parser emits "not" only for != and NOT IN, which in Jira never match an empty field.
+        # Applied here rather than in the parser so predicates already cached in boards.json get it.
+        field = _negated_field(predicate["clause"])
+        if field is not None and not _field_has_value(field, component=component, labels=labels, project=project):
+            return False
         return not evaluate_predicate(predicate["clause"], component=component, labels=labels, project=project)
     if op == "eq":
         field = predicate["field"]
@@ -251,3 +229,24 @@ def evaluate_predicate(
             return bool(project) and project.lower() == value
         raise ValueError(f"unknown predicate field: {field!r}")
     raise ValueError(f"unknown predicate node: {predicate!r}")
+
+
+def _negated_field(clause: dict[str, Any]) -> str | None:
+    """The single field a negated `eq` leaf, or OR of `eq` leaves (NOT IN), compares."""
+    if clause.get("op") == "eq":
+        return clause.get("field")
+    if clause.get("op") == "or":
+        fields = {_negated_field(child) for child in clause.get("clauses", [])}
+        if len(fields) == 1:
+            return fields.pop()
+    return None
+
+
+def _field_has_value(field: str, *, component: str | None, labels: list[str], project: str | None) -> bool:
+    if field == "component":
+        return bool(component)
+    if field == "labels":
+        return bool(labels)
+    if field == "project":
+        return bool(project)
+    raise ValueError(f"unknown predicate field: {field!r}")

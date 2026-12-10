@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from .config import ProjectSettings
-from .jql import compile_jql, scope_predicate_to_project
+from .jql import compile_jql
 from .sync import FALLBACK_DONE_STATUS_NAMES, read_json, utc_now, write_json
 
 
@@ -437,22 +438,30 @@ def write_project_registry(jira_dir: Path, projects: tuple[ProjectSettings, ...]
 
 
 def seed_project_registry(jira_dir: Path, projects: tuple[ProjectSettings, ...]) -> None:
-    """Fill in a registry entry for any project config.toml declares that the
-    registry has never recorded at all, so a freshly added `read_only = true`
-    takes effect on the very next command instead of staying "fully permissive"
-    (see load_project_registry) until someone happens to run a full `sync`.
+    """Bring the registry up to date with the current config's read-only
+    declarations on every command, so a freshly added `read_only = true`
+    takes effect immediately -- staging and pushing alike (see shadow.py's
+    push_key) -- instead of staying permissive (see load_project_registry)
+    until someone happens to run a full `sync`.
 
-    Deliberately additive-only: a project already present in the registry --
-    however it got there -- is left untouched, even if this config disagrees
-    (e.g. a `--config` pointed at a file without read_only info). Only
-    write_project_registry's full overwrite, from `sync`, may change or
-    remove an existing entry; this only ever adds ones that were missing."""
+    Fills in an entry for any project the registry has never recorded, and
+    marks an existing entry read-only when the config now declares it so.
+    It never loosens: a project already present in the registry as read-only
+    stays read-only even if this config disagrees (e.g. a `--config` pointed
+    at a file without read_only info). Only write_project_registry's full
+    overwrite, from `sync`, may clear read-only or remove an entry."""
     existing = load_project_registry(jira_dir)
-    missing = {p.key: p for p in projects if p.key not in existing}
-    if not missing:
+    updates = {
+        p.key: {"readOnly": p.read_only, "default": p.default}
+        for p in projects
+        if p.key not in existing or (p.read_only and not existing[p.key]["readOnly"])
+    }
+    for key, entry in updates.items():
+        if key in existing:
+            entry["default"] = existing[key]["default"]
+    if not updates:
         return
-    merged = {**existing, **{key: {"readOnly": p.read_only, "default": p.default} for key, p in missing.items()}}
-    write_json(project_registry_path(jira_dir), {"projects": merged})
+    write_json(project_registry_path(jira_dir), {"projects": {**existing, **updates}})
 
 
 def load_project_registry(jira_dir: Path) -> dict[str, dict[str, bool]]:
@@ -679,14 +688,17 @@ def load_all_boards_with_settings(jira_dir: Path) -> list[dict[str, Any]]:
     purely local on/off switch -- independent of whether the board's own
     filter is supported, see its unsupportedReason). This is the one list
     both the Meta > Boards screen and the Filters picker consume."""
+    return with_board_settings(jira_dir, load_all_boards(jira_dir))
+
+
+def with_board_settings(jira_dir: Path, jira_boards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`jira_boards` tagged kind="jira" with their local active switch, followed by every
+    locally-defined board (kind="local"). Local boards are not tied to one project."""
     settings = load_board_settings(jira_dir)
     disabled_ids = set(settings["disabledBoardIds"])
-    jira_boards = [
-        {**board, "kind": "jira", "active": str(board.get("id")) not in disabled_ids}
-        for board in load_all_boards(jira_dir)
-    ]
+    tagged = [{**board, "kind": "jira", "active": str(board.get("id")) not in disabled_ids} for board in jira_boards]
     local_boards = [{**board, "kind": "local"} for board in settings["localBoards"]]
-    return [*jira_boards, *local_boards]
+    return [*tagged, *local_boards]
 
 
 def refresh_versions_api(
@@ -923,25 +935,29 @@ def field_clause_names(client: ProjectMetadataClient, field_id: str) -> list[str
     return [field_id]
 
 
-def fetch_backlog_keys(client: ProjectMetadataClient, board_id: object) -> list[str]:
+def _fetch_agile_issue_keys(client: Any, path: str) -> list[str]:
+    """Collects issue keys from a paginated Agile issue listing, in Jira's order. Jira may return
+    fewer issues than maxResults asks for and may omit `total`, so each request starts after the
+    issues actually received, and the listing ends on an empty page, `isLast`, or reaching `total`."""
     keys: list[str] = []
     start = 0
     while True:
-        page = client.get(
-            f"rest/agile/1.0/board/{board_id}/backlog",
-            params={"startAt": start, "maxResults": 100, "fields": "key"},
-        )
+        page = client.get(path, params={"startAt": start, "maxResults": 100, "fields": "key"})
         if not isinstance(page, dict):
             break
         issues = page.get("issues")
-        if not isinstance(issues, list):
+        if not isinstance(issues, list) or not issues:
             break
         keys.extend(issue["key"] for issue in issues if isinstance(issue, dict) and isinstance(issue.get("key"), str))
+        start += len(issues)
         total = page.get("total")
-        if not isinstance(total, int) or start + 100 >= total:
+        if page.get("isLast") is True or (isinstance(total, int) and start >= total):
             break
-        start += 100
     return keys
+
+
+def fetch_backlog_keys(client: ProjectMetadataClient, board_id: object) -> list[str]:
+    return _fetch_agile_issue_keys(client, f"rest/agile/1.0/board/{board_id}/backlog")
 
 
 def fetch_board_keys(client: Any, board_id: object) -> list[str]:
@@ -951,31 +967,17 @@ def fetch_board_keys(client: Any, board_id: object) -> list[str]:
     display order the same way fetch_backlog_keys's return value already is
     for "backlog" (see with_local_index_fields, view.py), even though
     nothing used that ordering property until now."""
-    keys: list[str] = []
-    start = 0
-    while True:
-        page = client.get(
-            f"rest/agile/1.0/board/{board_id}/issue",
-            params={"startAt": start, "maxResults": 100, "fields": "key"},
-        )
-        if not isinstance(page, dict):
-            break
-        issues = page.get("issues")
-        if not isinstance(issues, list):
-            break
-        keys.extend(issue["key"] for issue in issues if isinstance(issue, dict) and isinstance(issue.get("key"), str))
-        total = page.get("total")
-        if not isinstance(total, int) or start + 100 >= total:
-            break
-        start += 100
-    return keys
+    return _fetch_agile_issue_keys(client, f"rest/agile/1.0/board/{board_id}/issue")
 
 
-def move_issue_to_backlog(client: Any, key: str) -> None:
-    """POST rest/agile/1.0/backlog/issue -- removes `key` from whatever
-    sprint/board placement it has, same as dragging a card down into Jira's
-    own Backlog section."""
-    client.move_issues_to_backlog([key])
+def move_issue_to_backlog(client: Any, board_id: object, key: str) -> None:
+    """POST rest/agile/1.0/backlog/{boardId}/issue -- moves `key` into this board's backlog, the
+    same as dragging a card into the board's own Backlog section. Deliberately not the library's
+    move_issues_to_backlog: that is Jira's global POST backlog/issue, which removes the issue from
+    every future and active sprint rather than only the selected board's."""
+    if board_id is None:
+        raise MetadataError(f"cannot move {key} to a backlog: the board has no Jira board id")
+    client.post(client.get_agile_resource_url(f"backlog/{board_id}/issue"), json={"issues": [key]})
 
 
 def move_issue_to_board(client: Any, board_id: object, key: str) -> None:
@@ -1004,11 +1006,31 @@ def fetch_rank_field_id(client: Any) -> str | None:
     return None
 
 
+def rank_custom_field_number(rank_field_id: str) -> int:
+    """issue/rank's rankCustomFieldId is the field's number (10019), not its id
+    ("customfield_10019"): Jira Cloud rejects the id string with 400 "Invalid request
+    payload" (confirmed live). fetch_rank_field_id returns the id, so convert here."""
+    match = re.fullmatch(r"customfield_(\d+)", rank_field_id.strip())
+    if not match:
+        raise MetadataError(f"unexpected Rank field id {rank_field_id!r}; expected customfield_<number>")
+    return int(match.group(1))
+
+
 def rank_issue_before(client: Any, key: str, before_key: str, rank_field_id: str) -> None:
     """PUT rest/agile/1.0/issue/rank -- places `key` immediately before
     `before_key` in Jira's own rank order, the same operation dragging a
     card to a new position in Jira's backlog view performs."""
-    client.update_rank([key], before_key, rank_field_id)
+    client.update_rank([key], before_key, rank_custom_field_number(rank_field_id))
+
+
+def rank_issue_after(client: Any, key: str, after_key: str, rank_field_id: str) -> None:
+    """PUT rest/agile/1.0/issue/rank with rankAfterIssue -- places `key` immediately after
+    `after_key`, for a drop below a section's last row, where there is no issue to rank before.
+    The library's update_rank only supports rankBeforeIssue."""
+    client.put(
+        client.get_agile_resource_url("issue/rank"),
+        data={"issues": [key], "rankAfterIssue": after_key, "rankCustomFieldId": rank_custom_field_number(rank_field_id)},
+    )
 
 
 def refresh_boards_api(
@@ -1045,14 +1067,12 @@ def refresh_boards_api(
             if not jql:
                 reason = "board has no filter JQL"
             else:
+                # Evaluated as saved: a company-managed board's filter may
+                # span several projects, and the project the board was
+                # discovered through imposes no extra constraint. Keeping
+                # Jira boards away from other sources' items (Freshdesk) is
+                # db.recompute_board_membership's job.
                 predicate, reason = compile_jql(jql, component_field_names=component_field_names)
-                if predicate is not None:
-                    # A board only ever shows issues from its own project,
-                    # even when its saved filter doesn't literally say so
-                    # (that's real Jira behavior, not a JQL quirk) -- so an
-                    # unscoped filter is implicitly AND-ed with this board's
-                    # own project rather than matching every project.
-                    predicate = scope_predicate_to_project(predicate, project)
 
         backlog_keys: list[str] | None = None
         try:

@@ -151,3 +151,60 @@ def test_start_and_stop_run_the_background_thread(tmp_path: Path) -> None:
     syncer.stop()
 
     assert syncer._thread is not None and not syncer._thread.is_alive()
+
+
+def test_malformed_state_starts_with_full_sync(tmp_path: Path) -> None:
+    path = tmp_path / 'meta/watch-state.json'
+    path.parent.mkdir(parents=True)
+    path.write_text('{truncated')
+    calls: list[Any] = []
+    _syncer(tmp_path, Clock(), calls).tick()
+    assert calls == [('full',)]
+
+
+def test_rate_limit_never_jitters_below_retry_after(tmp_path: Path) -> None:
+    class Response:
+        status_code = 429
+        headers = {'Retry-After': '120'}
+
+    class Limited(Exception):
+        response = Response()
+
+    def full() -> int:
+        raise Limited()
+
+    syncer = BackgroundSync(tmp_path, quick=lambda since: 0, full=full, jitter=lambda seconds: seconds * .9)
+    assert syncer.tick() >= 120
+
+
+def test_scope_change_forces_full_sync(tmp_path: Path) -> None:
+    clock = Clock()
+    calls: list[str] = []
+    def create(scope: object) -> BackgroundSync:
+        return BackgroundSync(tmp_path, quick=lambda since: calls.append('quick') or 0,
+                              full=lambda: calls.append('full') or 0, now=clock, scope=scope)
+    create([{'project': 'SAT', 'history': 6}]).tick()
+    clock.t += 60
+    create([{'project': 'SAT', 'history': 6}]).tick()
+    create([{'project': 'SAT', 'history': 24}]).tick()
+    create([{'project': 'SAT', 'history': 24}, {'project': 'OPS'}]).tick()
+    assert calls == ['full', 'quick', 'full', 'full']
+
+
+def test_activity_update_uses_scheduler_state_lock(tmp_path: Path) -> None:
+    import threading
+    syncer = _syncer(tmp_path, Clock(), [])
+    syncer.state = 'paused'
+    entered, finished = threading.Event(), threading.Event()
+    def touch() -> None:
+        entered.set()
+        syncer.touch()
+        finished.set()
+    with syncer._lock:
+        worker = threading.Thread(target=touch)
+        worker.start()
+        assert entered.wait(2)
+        was_blocked = not finished.wait(.1)
+    worker.join(2)
+    assert was_blocked
+    assert finished.is_set() and syncer._wake.is_set()

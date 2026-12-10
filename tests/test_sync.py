@@ -332,6 +332,41 @@ def test_sync_project_writes_component_layout_and_manifest(tmp_path: Path) -> No
     assert "[3/7] Syncing changed issues... 2/2 SAT-2 changed=1 unchanged=0" in progress
 
 
+def test_sync_project_rebuilds_the_index_with_each_projects_own_component_field(tmp_path: Path) -> None:
+    from jira_workbench.db import list_items
+
+    # Already synced by an earlier PLAT sync: PLAT uses the native components field, but the
+    # issue also has a value in SAT's customfield_10071.
+    write_json(
+        tmp_path / "components/plat-native/PLAT-7/issue.json",
+        {
+            "key": "PLAT-7",
+            "fields": {
+                "summary": "PLAT issue",
+                "status": {"name": "Open"},
+                "components": [{"name": "Plat Native"}],
+                "customfield_10071": {"value": "Not PLAT's field"},
+            },
+        },
+    )
+
+    sync_project(
+        SyncConfig(
+            project="SAT",
+            component_field="customfield_10071",
+            jira_dir=tmp_path,
+            index_component_fields={"SAT": "components", "PLAT": None},
+        ),
+        FakeJiraClient(),
+        progress=None,
+    )
+
+    components = {item["key"]: item["component"] for item in list_items(tmp_path)}
+    assert components["PLAT-7"] == "Plat Native"
+    # The synced project's own (possibly --component-field overridden) field wins over the map.
+    assert components["SAT-1"] == "API Team"
+
+
 def test_sync_project_fetches_each_issue_with_its_changelog(tmp_path: Path) -> None:
     # expand="changelog" -- written verbatim into issue.json (sync.py does
     # no filtering of the raw API response) so view.py's last_changed_by/
@@ -722,6 +757,34 @@ def test_remove_deleted_issues_deletes_the_local_directory(tmp_path: Path) -> No
     assert not directory.exists()
 
 
+def test_remove_deleted_issues_moves_the_directory_to_a_recoverable_trash(tmp_path: Path) -> None:
+    # Regression (#52 review): Jira hides issues the account can no longer
+    # browse exactly like deleted ones, so the local copy must stay recoverable.
+    from jira_workbench.sync import trash_dir
+
+    client = FakeJiraClient()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+    original = read_json(tmp_path / "components/_unassigned/SAT-2/issue.json")
+
+    remove_deleted_issues(tmp_path, ["SAT-2"])
+
+    trashed = list(trash_dir(tmp_path).glob("SAT-2-*"))
+    assert len(trashed) == 1
+    assert trash_dir(tmp_path) == tmp_path / "trash"
+    assert read_json(trashed[0] / "issue.json") == original
+    assert {path.name for path in trashed[0].iterdir()} >= {"issue.json", "comments.json", "attachments.json", "sync.json"}
+
+
+def test_remove_deleted_issues_keeps_both_copies_when_a_key_is_trashed_twice(tmp_path: Path) -> None:
+    from jira_workbench.sync import trash_dir
+
+    for _ in range(2):
+        write_json(tmp_path / "components/_unassigned/SAT-2/issue.json", {"key": "SAT-2", "fields": {}})
+        assert remove_deleted_issues(tmp_path, ["SAT-2"]) == ["SAT-2"]
+
+    assert len(list(trash_dir(tmp_path).glob("SAT-2-*"))) == 2
+
+
 def test_remove_deleted_issues_refuses_to_delete_a_directory_with_a_shadow(tmp_path: Path) -> None:
     client = FakeJiraClient()
     sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
@@ -748,7 +811,65 @@ def test_sync_project_removes_a_locally_synced_issue_deleted_in_jira(tmp_path: P
     assert result.deleted_keys == ("SAT-2",)
     assert result.shadow_protected_deleted_keys == ()
     assert not (tmp_path / "components/_unassigned/SAT-2").exists()
-    assert any("Removed 1 item(s) deleted in Jira: SAT-2" in line for line in progress)
+    assert any("Moved 1 item(s) no longer found in Jira" in line and "SAT-2" in line for line in progress)
+    from jira_workbench import db
+    from jira_workbench.sync import trash_dir
+
+    assert (next(trash_dir(tmp_path).glob("SAT-2-*")) / "issue.json").exists()
+    assert {item["key"] for item in db.list_items(tmp_path)} == {"SAT-1"}
+
+
+def test_sync_project_falls_back_to_per_key_checks_when_the_batch_query_is_rejected(tmp_path: Path) -> None:
+    # Jira may answer `key in (...)` with HTTP 400 when one listed key no
+    # longer exists; that must not abort the sync or hide the other keys.
+    import requests
+
+    class RejectingClient(FakeJiraClientForDeletionCheck):
+        def enhanced_jql_get_list_of_tickets(self, jql, fields="*all", limit=None, expand=None):
+            if "key in (" in jql:
+                self.calls.append(("enhanced_jql_get_list_of_tickets", jql, fields, limit))
+                keys = jql.split("key in (", 1)[1].rstrip(")").split(", ")
+                missing = [key for key in keys if key not in self.still_exists_keys]
+                if missing:
+                    response = requests.Response()
+                    response.status_code = 400
+                    raise requests.HTTPError(f"An issue key {missing[0]} does not exist", response=response)
+                return [{"key": key} for key in keys]
+            return super().enhanced_jql_get_list_of_tickets(jql, fields, limit, expand)
+
+    client = RejectingClient(index_keys=["SAT-1", "SAT-2", "SAT-3"])
+    config = SyncConfig(project="SAT", jira_dir=tmp_path)
+    sync_project(config, client, progress=None)
+
+    client.index_keys = ["SAT-1"]
+    client.still_exists_keys = {"SAT-3"}
+    result = sync_project(config, client, progress=None)
+
+    assert result.deleted_keys == ("SAT-2",)
+    assert (tmp_path / "components/_unassigned/SAT-3/issue.json").exists()
+    assert not (tmp_path / "components/_unassigned/SAT-2").exists()
+    single_key_queries = [call[1] for call in client.calls if call[0] == "enhanced_jql_get_list_of_tickets" and "key in (SAT-" in call[1] and "," not in call[1]]
+    assert any("key in (SAT-2)" in jql for jql in single_key_queries)
+
+
+def test_detect_deleted_issues_keeps_a_key_whose_single_lookup_fails_unexpectedly(tmp_path: Path) -> None:
+    import requests
+
+    class FailingClient(FakeJiraClientForDeletionCheck):
+        def enhanced_jql_get_list_of_tickets(self, jql, fields="*all", limit=None, expand=None):
+            if "key in (" in jql:
+                response = requests.Response()
+                response.status_code = 503
+                raise requests.HTTPError("unavailable", response=response)
+            return super().enhanced_jql_get_list_of_tickets(jql, fields, limit, expand)
+
+    client = FailingClient()
+    sync_project(SyncConfig(project="SAT", jira_dir=tmp_path), client, progress=None)
+
+    deleted, shadow_protected = detect_deleted_issues(tmp_path, "SAT", client, {"SAT-1"})
+
+    assert deleted == []
+    assert shadow_protected == []
 
 
 def test_sync_project_keeps_a_deleted_issue_with_unpushed_edits_and_reports_it(tmp_path: Path) -> None:
@@ -998,3 +1119,98 @@ def test_update_manifest_items_builds_a_full_manifest_when_none_exists(tmp_path:
     update_manifest_items(tmp_path, ["SAT-2"])
 
     assert [item["key"] for item in read_json(tmp_path / "manifest.json")["workItems"]] == ["SAT-1", "SAT-2"]
+
+
+def test_sync_refreshes_native_components_before_issues_and_reports_roster_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import jira_workbench.metadata as metadata
+
+    events: list[str] = []
+
+    class Client(FakeJiraClient):
+        def get_project_components(self, project: str) -> Any:
+            events.append('components')
+            return [{'id': '1', 'name': 'Example'}]
+
+        def enhanced_jql_get_list_of_tickets(self, *args: Any, **kwargs: Any) -> Any:
+            events.append('issues')
+            assert (tmp_path / 'meta/SAT/components.json').exists()
+            return super().enhanced_jql_get_list_of_tickets(*args, **kwargs)
+
+    def assignees(*args: Any, **kwargs: Any) -> Any:
+        events.append('assignees')
+        return {'assignees': [], 'source': 'role-api-fallback'}
+
+    def boards(*args: Any, **kwargs: Any) -> Any:
+        from jira_workbench.db import list_items
+        events.append('boards')
+        assert len(list_items(tmp_path)) == 2
+        return {'boards': []}
+
+    monkeypatch.setattr(metadata, 'refresh_assignees_api', assignees)
+    monkeypatch.setattr(metadata, 'refresh_boards_api', boards)
+    messages: list[str] = []
+
+    result = sync_project(
+        SyncConfig(project='SAT', component_field='components', jira_dir=tmp_path),
+        Client(), progress=messages.append,
+    )
+
+    assert events == ['assignees', 'components', 'issues', 'boards']
+    assert (result.assignee_count, result.component_count, result.board_count) == (0, 1, 0)
+    assert any('classic role-based API' in message for message in messages)
+
+
+def test_quick_sync_indexes_completed_writes_before_later_fetch_failure(tmp_path: Path) -> None:
+    from jira_workbench.db import list_items
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+    import pytest
+    _initial_sync(tmp_path)
+    class Client(FakeQuickClient):
+        def get_issue(self, key: str, **kwargs: Any) -> Any:
+            if key == 'SAT-2':
+                raise RuntimeError('second fetch failed')
+            return super().get_issue(key, **kwargs)
+    client = Client({'SAT-1': '2026-08-01T00:00:00Z', 'SAT-2': '2026-08-01T00:00:00Z'})
+    with pytest.raises(RuntimeError, match='second fetch failed'):
+        quick_sync(tmp_path, [QuickSyncProject('SAT', 'customfield_10071')], client, since_minutes=7)
+    rows = {row['key']: row for row in list_items(tmp_path)}
+    assert rows['SAT-1']['summary'] == 'Changed SAT-1'
+    assert rows['SAT-2']['summary'] != 'Changed SAT-2'
+
+
+def test_sync_lock_supports_windows_without_fcntl(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys
+    from types import SimpleNamespace
+    from jira_workbench.sync import sync_lock
+    calls: list[tuple[int, int]] = []
+    fake = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2,
+                           locking=lambda fd, operation, length: calls.append((operation, length)))
+    monkeypatch.setitem(sys.modules, 'fcntl', None)
+    monkeypatch.setitem(sys.modules, 'msvcrt', fake)
+    with sync_lock(tmp_path):
+        assert calls == [(1, 1)]
+    assert calls == [(1, 1), (2, 1)]
+
+
+def test_windows_sync_lock_reports_contention_and_releases_on_error(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys
+    import errno
+    from types import SimpleNamespace
+    import pytest
+    from jira_workbench.sync import sync_lock, SyncLockBusy
+    calls: list[int] = []
+    def locking(fd: int, operation: int, length: int) -> None:
+        calls.append(operation)
+        if len(calls) == 1:
+            raise OSError(errno.EACCES, 'locked')
+    monkeypatch.setitem(sys.modules, 'fcntl', None)
+    monkeypatch.setitem(sys.modules, 'msvcrt', SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking))
+    with pytest.raises(SyncLockBusy):
+        with sync_lock(tmp_path, blocking=False):
+            pytest.fail('contended lock entered')
+    with pytest.raises(RuntimeError, match='body error'):
+        with sync_lock(tmp_path):
+            raise RuntimeError('body error')
+    assert calls == [1, 1, 2]
