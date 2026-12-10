@@ -183,7 +183,7 @@ def raise_if_project_read_only(jira_dir: Path, key: str) -> None:
 
 
 def set_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any]:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return set_draft_field(jira_dir, key, field, value)
     raise_if_project_read_only(jira_dir, key)
     shadow = ensure_shadow(jira_dir, key)
@@ -197,7 +197,7 @@ def set_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any
 
 
 def unset_field(jira_dir: Path, key: str, field: str) -> dict[str, Any]:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return unset_draft_field(jira_dir, key, field)
     raise_if_project_read_only(jira_dir, key)
     shadow = ensure_shadow(jira_dir, key)
@@ -322,7 +322,7 @@ def set_status_change(
 
 
 def commit_shadow(jira_dir: Path, key: str) -> dict[str, Any]:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return commit_draft(jira_dir, key)
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
@@ -376,7 +376,7 @@ def field_value(issue: dict[str, Any], field: str) -> Any:
 
 
 def render_diff(jira_dir: Path, key: str) -> str:
-    if is_draft_key(key):
+    if is_draft_key(key, jira_dir):
         return render_draft(jira_dir, key)
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
@@ -1046,8 +1046,11 @@ DRAFT_FIELD_ORDER = ("type", "summary", "parent", "component", "priority", "fixV
 
 
 
-def is_draft_key(key: str) -> bool:
-    return key.upper().startswith(DRAFT_PREFIX) and key[len(DRAFT_PREFIX):].isdigit()
+def is_draft_key(key: str, jira_dir: Path | None = None) -> bool:
+    if not (key.upper().startswith(DRAFT_PREFIX) and key[len(DRAFT_PREFIX):].isdigit()):
+        return False
+    # Synced Jira identities take precedence over the local placeholder syntax.
+    return jira_dir is None or find_existing_issue(jira_dir / "components", key.upper()) is None
 
 
 
@@ -1067,6 +1070,8 @@ def _next_draft_key(jira_dir: Path) -> str:
     stored = counter.get("next") if isinstance(counter, dict) else None
     existing = [int(key[len(DRAFT_PREFIX):]) for key in all_draft_keys(jira_dir)]
     number = max([stored if isinstance(stored, int) else 1, *(n + 1 for n in existing)])
+    while not is_draft_key(f"{DRAFT_PREFIX}{number}", jira_dir):
+        number += 1
     write_json(counter_path, {"next": number + 1})
     return f"{DRAFT_PREFIX}{number}"
 
@@ -1154,7 +1159,7 @@ def create_draft(
     if missing:
         raise ShadowError(f"a draft needs {' and '.join(missing)}")
     parent = cleaned.get("parent")
-    if isinstance(parent, str) and is_draft_key(parent) and load_draft(jira_dir, parent) is None:
+    if isinstance(parent, str) and is_draft_key(parent, jira_dir) and load_draft(jira_dir, parent) is None:
         raise ShadowError(f"parent {parent} is not an existing draft")
     drafts_dir(jira_dir).mkdir(parents=True, exist_ok=True)
     draft = {
@@ -1173,11 +1178,15 @@ def create_draft(
 
 def set_draft_field(jira_dir: Path, key: str, field: str, value: Any) -> dict[str, Any]:
     draft = require_draft(jira_dir, key)
+    if is_project_read_only(jira_dir, str(draft["project"])):
+        raise ShadowError(f"project {draft['project']} is read-only")
     cleaned = _clean_draft_fields({field: value})
     fields = draft.setdefault("fields", {})
     if field in cleaned:
         if field == "parent" and cleaned[field] == str(draft["key"]):
             raise ShadowError(f"{key} cannot be its own parent")
+        if field == "parent" and is_draft_key(cleaned[field], jira_dir) and load_draft(jira_dir, cleaned[field]) is None:
+            raise ShadowError(f"parent {cleaned[field]} is not an existing draft")
         fields[field] = cleaned[field]
     elif field in _DRAFT_REQUIRED:
         raise ShadowError(f"{key}: {field} cannot be empty")
@@ -1193,6 +1202,8 @@ def unset_draft_field(jira_dir: Path, key: str, field: str) -> dict[str, Any]:
     if field in _DRAFT_REQUIRED:
         raise ShadowError(f"{key}: {field} is required on a draft and cannot be unset")
     draft = require_draft(jira_dir, key)
+    if is_project_read_only(jira_dir, str(draft["project"])):
+        raise ShadowError(f"project {draft['project']} is read-only")
     draft.setdefault("fields", {}).pop(field, None)
     draft["state"] = "working"
     save_draft(jira_dir, draft)

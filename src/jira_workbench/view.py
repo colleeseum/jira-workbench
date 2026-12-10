@@ -2617,7 +2617,7 @@ def detailed_shadow_report_lines(jira_dir: Path, keys: list[str]) -> list[str]:
         "",
     ]
     for key in keys:
-        if is_draft_key(key):
+        if is_draft_key(key, jira_dir):
             # A draft has no remote issue to compare against: every field is new.
             lines.extend(render_draft(jira_dir, key).splitlines())
             lines.append("")
