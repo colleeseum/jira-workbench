@@ -1317,7 +1317,7 @@ def _filter_form(jira_dir: Path, config: WorkbenchConfig, query: dict[str, Any],
     assignee_field = _checkbox_field(
         "Assignee",
         "assignee",
-        [(VIRTUAL_ASSIGNED, assigned_total), *assignee_counts] if assigned_total else assignee_counts,
+        [(VIRTUAL_ASSIGNED, assigned_total), *assignee_counts],
         query["assignee"],
         query,
     )

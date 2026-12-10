@@ -7171,3 +7171,17 @@ def test_post_new_issue_resolves_assignee_from_target_projects_roster(
     }, follow_redirects=False)
     assert response.status_code == 303
     assert create_client.created_fields['assignee'] == {'accountId': 'target-id'}
+
+
+def test_assigned_filter_stays_selected_when_no_issues_have_an_assignee(tmp_path: Path) -> None:
+    write_json(tmp_path / 'components/example/SAT-1/issue.json', {
+        'key': 'SAT-1', 'fields': {'summary': 'Unassigned example', 'issuetype': {'name': 'Task'}},
+    })
+    build_manifest(tmp_path)
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    checklist = _field_checklist(client.get('/', params={'assignee': '(assigned)'}).text, 'Assignee')
+
+    assert 'value="(assigned)" checked' in checklist
+    assigned_row = checklist[checklist.index('value="(assigned)"'):]
+    assert '<span class="count">0</span>' in assigned_row[:assigned_row.index('</label>')]
