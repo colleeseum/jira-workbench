@@ -958,3 +958,44 @@ def test_sync_project_survives_metadata_refresh_failures(tmp_path: Path, monkeyp
     assert (result.assignee_count, result.component_count, result.board_count) == (None, None, None)
     assert any("assignee refresh skipped: nope" in line for line in progress)
     assert any("board refresh skipped: nope" in line for line in progress)
+
+
+def test_sync_refreshes_native_components_before_issues_and_reports_roster_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import jira_workbench.metadata as metadata
+
+    events: list[str] = []
+
+    class Client(FakeJiraClient):
+        def get_project_components(self, project: str) -> Any:
+            events.append('components')
+            return [{'id': '1', 'name': 'Example'}]
+
+        def enhanced_jql_get_list_of_tickets(self, *args: Any, **kwargs: Any) -> Any:
+            events.append('issues')
+            assert (tmp_path / 'meta/SAT/components.json').exists()
+            return super().enhanced_jql_get_list_of_tickets(*args, **kwargs)
+
+    def assignees(*args: Any, **kwargs: Any) -> Any:
+        events.append('assignees')
+        return {'assignees': [], 'source': 'role-api-fallback'}
+
+    def boards(*args: Any, **kwargs: Any) -> Any:
+        from jira_workbench.db import list_items
+        events.append('boards')
+        assert len(list_items(tmp_path)) == 2
+        return {'boards': []}
+
+    monkeypatch.setattr(metadata, 'refresh_assignees_api', assignees)
+    monkeypatch.setattr(metadata, 'refresh_boards_api', boards)
+    messages: list[str] = []
+
+    result = sync_project(
+        SyncConfig(project='SAT', component_field='components', jira_dir=tmp_path),
+        Client(), progress=messages.append,
+    )
+
+    assert events == ['assignees', 'components', 'issues', 'boards']
+    assert (result.assignee_count, result.component_count, result.board_count) == (0, 1, 0)
+    assert any('classic role-based API' in message for message in messages)
