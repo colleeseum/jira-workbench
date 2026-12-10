@@ -4234,125 +4234,6 @@ def _freshdesk_text_html(html_value: Any, text_value: Any) -> str:
     return f'<div style="white-space: pre-wrap;">{html.escape(text)}</div>'
 
 
-def render_freshdesk_detail_page(
-    jira_dir: Path,
-    config: WorkbenchConfig,
-    key: str,
-    detail: dict[str, Any],
-    *,
-    flash: str | None = None,
-    flash_kind: str | None = None,
-) -> str:
-    """A deliberately minimal, read-only Detail page for a Freshdesk
-    ticket -- distinct from render_item_detail_page rather than routed
-    through it, since that function (format_issue/other_field_rows/etc.)
-    assumes Jira's raw fields.* shape throughout. No edit widgets, no
-    push/revert -- this source is read-only for this pass (see the
-    "Freshdesk as a second source" plan)."""
-    from .freshdesk import STATUS_NAMES as FRESHDESK_STATUS_NAMES
-    from .freshdesk import freshdesk_dir
-
-    ticket = detail["ticket"]
-    escaped_key = html.escape(key)
-    base_dir = freshdesk_dir(jira_dir)
-    agents_by_id = read_json(base_dir / "agents.json") if (base_dir / "agents.json").exists() else {}
-    groups_by_id = read_json(base_dir / "groups.json") if (base_dir / "groups.json").exists() else {}
-    status_names = read_json(base_dir / "statuses.json") if (base_dir / "statuses.json").exists() else {}
-    if not isinstance(agents_by_id, dict):
-        agents_by_id = {}
-    if not isinstance(groups_by_id, dict):
-        groups_by_id = {}
-    if not isinstance(status_names, dict):
-        status_names = {}
-    group_name = groups_by_id.get(str(ticket.get("group_id")), "") if ticket.get("group_id") else ""
-    responder = agents_by_id.get(str(ticket.get("responder_id")), "") if ticket.get("responder_id") else ""
-    # Only present when the ticket was synced with ?include=requester (see
-    # FreshdeskClient.list_tickets) -- a nested object, not flat ticket
-    # fields, so a ticket.json synced before that param existed will just
-    # show these two rows blank until the next resync, not crash.
-    requester = ticket.get("requester") if isinstance(ticket.get("requester"), dict) else {}
-    requester_name = requester.get("name") or ""
-    requester_email = requester.get("email") or ""
-
-    def field(label: str, value: Any) -> str:
-        text = html.escape(str(value)) if value not in (None, "") else ""
-        return f'<div class="detail-field"><label>{html.escape(label)}</label>{text}</div>'
-
-    status_name = status_names.get(str(ticket.get("status"))) or FRESHDESK_STATUS_NAMES.get(
-        ticket.get("status"), f"Status {ticket.get('status')}"
-    )
-    priority_name = _FRESHDESK_PRIORITY_NAMES.get(ticket.get("priority"), "")
-    tags = ticket.get("tags") if isinstance(ticket.get("tags"), list) else []
-    grid_html = "".join(
-        [
-            field("Status", status_name),
-            field("Priority", priority_name),
-            field("Type", ticket.get("type")),
-            field("Group", group_name),
-            field("Responder", responder),
-            field("Requester", requester_name),
-            field("Requester email", requester_email),
-            field("Updated", ticket.get("updated_at")),
-            field("Due by", ticket.get("due_by")),
-            field("Tags", ", ".join(str(tag) for tag in tags)),
-        ]
-    )
-
-    description_html = _freshdesk_text_html(ticket.get("description"), ticket.get("description_text"))
-
-    conversation_rows = "".join(
-        f'<li><p><strong>{html.escape(str(conversation.get("updated_at") or conversation.get("created_at") or ""))}'
-        f"</strong></p>{_freshdesk_text_html(conversation.get('body'), conversation.get('body_text'))}</li>"
-        for conversation in detail["conversations"]
-        if isinstance(conversation, dict)
-    )
-    comment_html = f'<ul class="detail-children">{conversation_rows}</ul>' if conversation_rows else "<p>No conversation yet.</p>"
-
-    # Read-only "jump to related item" navigation -- see the cross-source
-    # links plan. known_projects (not a directory scan) is what keeps this
-    # from treating a coincidentally similar-shaped id from an unrelated
-    # system (this account's own Craft.io idea ids look exactly like a
-    # Jira key) as a real link; find_existing_issue below is what keeps it
-    # from ever rendering a link to a Jira issue that isn't actually
-    # synced locally.
-    known_projects = {project.key for project in config.resolved_projects()}
-    linked_keys = [
-        jira_key
-        for jira_key in linked_jira_keys(ticket, detail["conversations"], known_projects)
-        if find_existing_issue(jira_dir / "components", jira_key) is not None
-    ]
-    linked_jira_html = ""
-    if linked_keys:
-        linked_rows = "".join(
-            f'<li><a href="/items/{html.escape(jira_key)}">{html.escape(jira_key)}</a></li>' for jira_key in linked_keys
-        )
-        linked_jira_html = (
-            f'<div class="detail-field-full"><label>Linked Jira issues</label>'
-            f'<ul class="detail-children">{linked_rows}</ul></div>'
-        )
-
-    flash_banner = ""
-    if flash:
-        kind = flash_kind or "success"
-        flash_banner = f'<p class="flash flash-{html.escape(kind)}">{html.escape(flash)}</p>'
-
-    body = f"""
-    <header>
-      <p><a href="/">Back to items</a></p>
-      <h1>{escaped_key}</h1>
-      {flash_banner}
-      <p><em>This is a Freshdesk ticket -- read-only in this workbench.</em></p>
-    </header>
-    <div class="detail-fields">{grid_html}</div>
-    {linked_jira_html}
-    <h2>Subject</h2>
-    <p>{html.escape(str(ticket.get("subject") or ""))}</p>
-    <h2>Description</h2>
-    <div>{description_html}</div>
-    <h2>Conversation</h2>
-    {comment_html}
-    """
-    return page(body, title=f"{key} - Jira Workbench", active_nav="items", form_wrapped=False)
 
 
 _FRESHDESK_PRIORITY_NAMES = {1: "Low", 2: "Medium", 3: "High", 4: "Urgent"}
@@ -5068,6 +4949,12 @@ def _components_rows(components: list[dict[str, Any]], project: str, archived_na
     return f'<table class="meta-table"><thead><tr>{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table>'
 
 
+def _confirm_handler(message: str) -> str:
+    # Attribute escaping alone does not escape JavaScript strings: browsers
+    # decode entities before compiling event handlers.
+    return html.escape(f"return confirm({json.dumps(message)})", quote=True)
+
+
 def _versions_rows(versions: list[dict[str, Any]], project: str) -> str:
     head = "<th>Name</th><th>ID</th><th>Released</th><th>Archived</th><th>Actions</th>"
     body_rows = []
@@ -5091,7 +4978,7 @@ def _versions_rows(versions: list[dict[str, Any]], project: str) -> str:
           <button type="submit">Archive</button>
         </form>
         <form method="post" action="/meta/versions/delete" style="display:inline-block"
-          onsubmit="return confirm('Delete version {name}? This cannot be undone.')">
+          onsubmit="{_confirm_handler("Delete version " + str(version.get("name", "")) + "? This cannot be undone.")}">
           {project_field}{identifier_field}
           <button type="submit">Delete</button>
         </form>
@@ -5170,7 +5057,7 @@ def _boards_rows_with_actions(boards: list[dict[str, Any]], project: str) -> str
         if kind == "local":
             delete_form = f"""
             <form method="post" action="/meta/boards/delete" style="display:inline-block"
-              onsubmit="return confirm('Delete local board {html.escape(identifier)}?')">
+              onsubmit="{_confirm_handler("Delete local board " + identifier + "?")}">
               <input type="hidden" name="project" value="{html.escape(project)}">
               <input type="hidden" name="name" value="{html.escape(identifier)}">
               <button type="submit">Delete</button>
@@ -5221,7 +5108,7 @@ def _labels_rows(counts: list[tuple[str, int]], project: str) -> str:
           <button type="submit">Rename</button>
         </form>
         <form method="post" action="/meta/labels/delete" style="display:inline-block"
-          onsubmit="return confirm('Delete label {escaped_label} from {count} issue(s) and push them now?')">
+          onsubmit="{_confirm_handler(f"Delete label {label} from {count} issue(s) and push them now?")}">
           {project_field}{label_field}
           <button type="submit">Delete</button>
         </form>

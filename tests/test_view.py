@@ -3048,3 +3048,46 @@ def test_group_subtasks_under_parents_does_not_nest_epic_children() -> None:
 
     assert [parent for _, parent in group_subtasks_under_parents(items)] == [None, None]
 
+
+
+@pytest.mark.parametrize('shadowed', [False, True])
+def test_indexed_reads_honor_custom_development_status_field(tmp_path: Path, shadowed: bool) -> None:
+    write_json(tmp_path / 'components/example/SAT-1/issue.json', {
+        'key': 'SAT-1', 'fields': {'summary': 'Example', 'customfield_10999': DEV_STATUS_PR_RAW},
+    })
+    build_manifest(tmp_path)
+    if shadowed:
+        set_field(tmp_path, 'SAT-1', 'summary', 'Local')
+    item = load_manifest_items(tmp_path, dev_status_field='customfield_10999')[0]
+    assert item['devStatus'] == parse_dev_status_summary(DEV_STATUS_PR_RAW)
+
+
+def test_version_rename_refreshes_board_membership_and_active_scope(tmp_path: Path) -> None:
+    from jira_workbench.metadata import cache_versions, add_local_board
+    from jira_workbench.db import list_items, recompute_board_membership
+    write_json(tmp_path / 'components/example/SAT-1/issue.json', {
+        'key': 'SAT-1', 'fields': {'summary': 'Example', 'fixVersions': [{'id': '1', 'name': 'Old'}]},
+    })
+    cache_versions(tmp_path, 'SAT', [{'id': '1', 'name': 'Old'}])
+    build_manifest(tmp_path)
+    add_local_board(tmp_path, 'New versions', {'fixVersion': ['New']}, None)
+    add_local_board(tmp_path, 'All versions', {}, None,
+                    active_filter={'fieldFilters': {'fixVersion': ['New']}, 'pattern': None})
+    cache_versions(tmp_path, 'SAT', [{'id': '1', 'name': 'New'}])
+    item = list_items(tmp_path)[0]
+    assert 'New versions' in item['boards']
+    assert item['boardStatus']['All versions'] == 'active'
+    recompute_board_membership(tmp_path)
+    assert 'New versions' in list_items(tmp_path)[0]['boards']
+
+
+def test_matching_indexed_development_field_needs_no_raw_issue_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jira_workbench.db import reindex_items
+    import jira_workbench.view as view
+    write_json(tmp_path / 'components/example/SAT-1/issue.json', {
+        'key': 'SAT-1', 'fields': {'customfield_10999': DEV_STATUS_PR_RAW},
+    })
+    build_manifest(tmp_path)
+    reindex_items(tmp_path, dev_status_field='customfield_10999')
+    monkeypatch.setattr(view, 'load_issue', lambda *args, **kwargs: pytest.fail('unnecessary raw issue read'))
+    assert load_manifest_items(tmp_path, dev_status_field='customfield_10999')[0]['devStatus'] is not None

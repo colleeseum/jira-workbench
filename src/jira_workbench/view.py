@@ -998,6 +998,13 @@ def _enrich_indexed_item(
             dev_status_field=dev_status_field,
         )
     indexed = dict(indexed)
+    requested_field = dev_status_field or DEV_STATUS_FIELD_DEFAULT
+    if (indexed.get("devStatusField") or DEV_STATUS_FIELD_DEFAULT) != requested_field:
+        # Older rows used the default field. Recompute only when the caller
+        # requests a different field; ordinary indexed reads stay file-free.
+        issue = load_issue(jira_dir, display_name(indexed.get("key")))
+        indexed["devStatus"] = parse_dev_status_summary(as_dict(issue.get("fields")).get(requested_field))
+        indexed["devStatusField"] = requested_field
     # fixVersion/fixVersions were resolved from the *versions cache as of
     # the last reindex* when this row was written -- a version can be
     # renamed since then without the issue itself changing (versions.json
@@ -1211,7 +1218,8 @@ def compute_issue_fields(
     result["statusCategoryChangeDate"] = display_name(fields.get("statuscategorychangedate"))
     result["issueId"] = issue.get("id")
     result["project"] = project
-    result["devStatus"] = parse_dev_status_summary(fields.get(dev_status_field or DEV_STATUS_FIELD_DEFAULT))
+    result["devStatusField"] = dev_status_field or DEV_STATUS_FIELD_DEFAULT
+    result["devStatus"] = parse_dev_status_summary(fields.get(result["devStatusField"]))
     result["labels"] = [label for label in as_list(fields.get("labels")) if isinstance(label, str)]
     return result
 

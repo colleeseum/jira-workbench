@@ -725,6 +725,7 @@ def cache_versions(jira_dir: Path, project: str, versions: list[dict[str, Any]])
     from . import db as _db
 
     _db.save_versions(jira_dir, project, sorted_versions, fetched_at)
+    _db.recompute_board_membership(jira_dir)
     return cache
 
 

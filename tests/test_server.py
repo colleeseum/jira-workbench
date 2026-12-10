@@ -1146,7 +1146,7 @@ def test_item_detail_page_labels_field_is_a_tag_input_not_checkboxes(tmp_path: P
 
     response = client.get("/items/SAT-1")
 
-    labels_section_start = response.text.index('<div class="detail-field-full">')
+    labels_section_start = response.text.index('<label>Labels</label>')
     labels_section = response.text[labels_section_start : labels_section_start + 500]
     assert 'type="checkbox"' not in labels_section
     assert 'name="value"' in labels_section
@@ -1349,23 +1349,26 @@ def test_item_detail_page_shows_children_before_labels(tmp_path: Path) -> None:
 
     response = client.get("/items/SAT-1")
 
-    assert '<label>Children (2)</label>' in response.text
-    assert '<a href="/items/SAT-2">SAT-2</a> First child <span class="child-status">(In Progress)</span>' in response.text
-    assert '<a href="/items/SAT-3">SAT-3</a> Second child <span class="child-status">(Done)</span>' in response.text
-    # "before Labels" -- the Children block's own position in the markup
-    # must come first, not just be present somewhere on the page.
-    children_index = response.text.index('<ul class="detail-children">')
+    assert '<label>Children (2)' in response.text
+    children_index = response.text.index('class="items-table children-table"')
+    children_grid = response.text[children_index:response.text.index('</table>', children_index)]
+    for key, summary, status in [('SAT-2', 'First child', 'In Progress'), ('SAT-3', 'Second child', 'Done')]:
+        assert f'<a href="/items/{key}">{key}</a>' in children_grid
+        assert summary in children_grid
+        assert status in children_grid
+    # The editable Children grid still precedes Labels.
     labels_index = response.text.index("<label>Labels")
     assert children_index < labels_index
 
 
-def test_item_detail_page_omits_children_section_for_a_childless_issue(tmp_path: Path) -> None:
+def test_item_detail_page_offers_child_creation_for_a_childless_issue(tmp_path: Path) -> None:
     client = _synced_client(tmp_path)
 
     response = client.get("/items/SAT-1")
 
-    assert "Children (" not in response.text
-    assert '<ul class="detail-children">' not in response.text
+    assert "Children (0)" in response.text
+    assert '/items/new?project=SAT&amp;epic=SAT-1' in response.text
+    assert 'class="items-table children-table"' not in response.text
 
 
 def test_item_detail_page_shows_issue_links_as_clickable_grid_rows(tmp_path: Path) -> None:
@@ -7583,3 +7586,36 @@ def test_serve_announces_shutdown_on_ctrl_c_and_stops_background_sync(
     assert out.index("Shutting down") < out.index("Stopping background refresh...") < out.index("Jira Workbench stopped.")
     assert sync.events == ["start", "stop"]
 
+
+
+@pytest.mark.parametrize('name', ["Bob's release", "'+(globalThis.injected=true)+'", '"\\\n</script>'])
+def test_metadata_confirmation_handlers_encode_names_as_javascript_strings(name: str) -> None:
+    from jira_workbench.server import _versions_rows, _boards_rows_with_actions, _labels_rows
+    pages = [
+        (_versions_rows([{'id': '1', 'name': name}], 'SAT'), f'Delete version {name}? This cannot be undone.'),
+        (_boards_rows_with_actions([{'name': name, 'kind': 'local'}], 'SAT'), f'Delete local board {name}?'),
+        (_labels_rows([(name, 1)], 'SAT'), f'Delete label {name} from 1 issue(s) and push them now?'),
+    ]
+    for markup, message in pages:
+        handler = html.unescape(re.search(r'onsubmit="([^"]+)"', markup).group(1))
+        assert handler.startswith('return confirm(') and handler.endswith(')')
+        # JSON string literals form valid JavaScript expressions while keeping
+        # every apostrophe/quote/backslash inside the data rather than code.
+        assert json.loads(handler[len('return confirm('):-1]) == message
+
+
+@pytest.mark.parametrize('submitted_project', ['SAT', 'OTHER'])
+def test_scope_pill_cannot_bypass_read_only_or_issue_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submitted_project: str
+) -> None:
+    client = _scope_list_client(tmp_path)
+    write_project_registry(tmp_path, (ProjectSettings(key='SAT', read_only=True),))
+    monkeypatch.setattr(jira_workbench.service, 'jira_api_client',
+                        lambda config: pytest.fail('unexpected Jira call'))
+    result = client.post('/items/SAT-1/board-scope', data={
+        'project': submitted_project, 'board': 'SAT board', 'target_scope': 'active',
+        'return_to': '//example.invalid',
+    }, follow_redirects=False)
+    assert result.status_code == 303
+    assert result.headers['location'].startswith('/items/SAT-1?')
+    assert 'flash_kind=error' in result.headers['location']

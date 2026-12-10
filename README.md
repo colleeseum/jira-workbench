@@ -287,6 +287,14 @@ Then open:
 http://127.0.0.1:8765
 ```
 
+A work item's Children section uses the same inline editors as the Items list.
+The `+` creates a child with the parent and its component, fix version, priority,
+and assignee prefilled. Subtasks have no child-creation section. Subtasks in the
+Items list stay directly under their visible parent, including across swimlanes.
+
+With a Jira board selected and Scope set to **(any scope)**, each row has a Scope
+control for Active or Backlog. Changing it moves the issue in Jira immediately.
+
 To keep the cache fresh while the server runs, add `--watch` (or set
 `watch = true` under `[serve]`):
 
@@ -446,6 +454,10 @@ Work item detail shows local hierarchy when available. Child items show their pa
 When Jira API access is configured, the detail view also shows a **Development** panel listing any branches/PRs already linked to the issue (via whatever git-hosting integration your Jira site has — GitHub, Bitbucket, etc.), fetched once when you open the item. This reads Jira's own Development panel data — read-only in this tool, and no GitHub/GitLab token or config is needed for it. Since that data comes from an internal Jira API rather than an officially documented one, the panel simply stays empty if it's ever unavailable rather than erroring. (Creating branches/PRs from jira-workbench is not implemented yet.)
 
 That same live check (`issue_editmeta`, fetched once per item opened) also drives two more editable fields beyond the fixed set: **Due date**, and *any* labels-type custom field your Jira site has (the same underlying field type as native Labels — for example a "Customers" field), discovered generically rather than hardcoded to one specific field. Neither shows up until that fetch succeeds, and both stay hidden (not erroring) if it fails or no API is configured — native Labels editing is unaffected either way, since it's always available regardless of that fetch. Due date takes `YYYY-MM-DD`; typing `(none)` clears it, leaving the prompt blank cancels (same convention as everywhere else a "no value" option exists). A labels-type custom field opens the same checklist picker as Labels.
+
+Custom `[view].dev_status_field` settings are honored when reading indexed issues;
+older indexes remain usable. Renaming a fix version also updates local board
+membership and active-scope filters without requiring an issue resync.
 
 The index list also has a **Dev** column with an at-a-glance Git/PR indicator for every synced issue — blank if there's no branch/PR, "Branch" if there's a branch but no PR yet, or the PR's state (Open/Draft/Merged/Declined) if there is one. Unlike the Development panel above, this needs no live API call at all: Jira Cloud already mirrors a summary of that data into a regular custom field (`[view].dev_status_field`, default `customfield_10000`) that a normal sync fetches for every issue. Click a Dev cell to resolve and open the actual branch/PR — that click is the one point this does make a live call (to fetch the real URL), and only for that one issue; if there's more than one branch/PR linked, a picker lets you choose which to open.
 

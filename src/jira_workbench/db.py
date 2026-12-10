@@ -31,6 +31,7 @@ from .view import (
     load_cached_boards,
     observed_status_category_map,
     version_id_to_name_map,
+    resolve_fix_version_names,
 )
 
 logger = logging.getLogger(__name__)
@@ -334,6 +335,7 @@ _EXTRA_KEYS = (
     "fixVersions",
     "rawFixVersions",
     "devStatus",
+    "devStatusField",
     "assigneeAvatarUrl",
     "statusCategoryChangeDate",
     "issueId",
@@ -509,7 +511,12 @@ def recompute_board_membership(jira_dir: Path, *, source_slug: str = DEFAULT_SOU
             # Local boards stay source-agnostic.
             boards = [board for board in boards if board.get("kind") == "local"]
         updates = []
+        version_names = version_id_to_name_map(jira_dir)
         for item in items:
+            if kind_row is not None and kind_row["kind"] == JIRA_SOURCE_KIND:
+                names = resolve_fix_version_names(jira_dir, item.get("rawFixVersions"), id_to_name=version_names)
+                item["fixVersion"] = names[0] if names else ""
+                item["fixVersions"] = names
             enriched = attach_board_fields(dict(item), item["key"], item.get("labels") or [], boards)
             updates.append(
                 (json.dumps(enriched["boards"]), json.dumps(enriched["boardStatus"]), sid, item["key"])
@@ -768,6 +775,7 @@ def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         "fixVersions": extra.get("fixVersions", []),
         "rawFixVersions": extra.get("rawFixVersions"),
         "devStatus": extra.get("devStatus"),
+        "devStatusField": extra.get("devStatusField"),
         "assigneeAvatarUrl": extra.get("assigneeAvatarUrl", ""),
         "statusCategoryChangeDate": extra.get("statusCategoryChangeDate", ""),
         "issueId": extra.get("issueId"),
