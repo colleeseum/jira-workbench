@@ -653,23 +653,23 @@ def push_dependencies(jira_dir: Path, keys: list[str]) -> dict[str, set[str]]:
     selected = set(keys)
     dependencies: dict[str, set[str]] = {key: set() for key in keys}
     for key in keys:
-        shadow = load_shadow(jira_dir, key)
+        shadow = load_draft(jira_dir, key) if is_draft_key(key, jira_dir) else load_shadow(jira_dir, key)
         if shadow is None:
             continue
-        parent_key = shadow_parent_key(shadow)
+        parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
         if parent_key in selected and parent_key != key:
             dependencies[key].add(parent_key)
     return dependencies
 
 
 def unselected_parent_blocker(jira_dir: Path, key: str, selected: set[str]) -> str | None:
-    shadow = load_shadow(jira_dir, key)
+    shadow = load_draft(jira_dir, key) if is_draft_key(key, jira_dir) else load_shadow(jira_dir, key)
     if shadow is None:
         return None
-    parent_key = shadow_parent_key(shadow)
+    parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
     if parent_key is None or parent_key in selected:
         return None
-    if is_draft_key(parent_key):
+    if is_draft_key(parent_key, jira_dir):
         return f"parent {parent_key} is a draft that has not been pushed yet"
     parent_shadow = optional_shadow(jira_dir, parent_key)
     if parent_shadow is not None:
@@ -964,84 +964,70 @@ def push_shadows(
     component_field_for: Callable[[str], str] | None = None,
     index_component_fields: ComponentFields = None,
 ) -> PushResult:
-    """Pushes the staged shadows for `keys` (all shadows when empty). `component_field_for`
-    resolves each issue's own project's component field, for pushes spanning several projects;
-    without it every issue uses `component_field`. `index_component_fields` is passed to each
-    post-push index rebuild (see refresh_local_issue_after_push)."""
+    """Push drafts and shadows in a shared parent dependency order.
+
+    Per-issue component fields and project-specific index mappings are preserved.
+    Dry runs carry successful draft validation in memory without rewriting files.
+    """
     requested = list(keys) if keys else all_draft_keys(jira_dir) + all_shadow_keys(jira_dir)
-    draft_keys = [key for key in requested if is_draft_key(key)]
-    shadow_keys = [key for key in requested if not is_draft_key(key)]
-    # Drafts first: a shadow on an existing issue may name a draft as its
-    # new parent, and that reference is rewritten to the real key on create.
-    draft_result = (
-        push_drafts(
-            jira_dir,
-            draft_keys,
-            jira_client,
-            dry_run=dry_run,
-            progress=progress,
-            component_field=component_field,
-            index_component_fields=index_component_fields,
-        )
-        if draft_keys
-        else PushResult(pushed=0, skipped=0, blocked=0, failed=0)
-    )
-    selected, dependencies = order_push_keys(jira_dir, shadow_keys)
+    selected, dependencies = order_push_keys(jira_dir, requested)
     selected_set = set(selected)
-    pushed, skipped, blocked, failed = (
-        draft_result.pushed,
-        draft_result.skipped,
-        draft_result.blocked,
-        draft_result.failed,
-    )
-    errors: list[str] = list(draft_result.errors)
+    pushed = skipped = blocked = failed = 0
+    errors: list[str] = []
     results: dict[str, str] = {}
+    validated_drafts: dict[str, str] = {}
     total = len(selected)
     for index, key in enumerate(selected, start=1):
         unmet = sorted(
             (dependency for dependency in dependencies.get(key, set()) if results.get(dependency) != "pushed"),
             key=issue_key_sort_key,
         )
-        if unmet:
-            blocked += 1
-            results[key] = "blocked"
-            if progress:
-                progress(f"{key}: blocked, dependency did not push: {', '.join(unmet)}")
-            continue
         blocker = unselected_parent_blocker(jira_dir, key, selected_set)
-        if blocker:
+        if unmet or blocker:
             blocked += 1
             results[key] = "blocked"
             if progress:
-                progress(f"{key}: blocked, {blocker}")
+                detail = f"dependency did not push: {', '.join(unmet)}" if unmet else blocker
+                progress(f"{key}: blocked, {detail}")
+            continue
+        if is_draft_key(key, jira_dir):
+            result = push_drafts(
+                jira_dir, [key], jira_client, dry_run=dry_run, progress=progress,
+                component_field=component_field, index_component_fields=index_component_fields,
+                validated_parents=validated_drafts,
+            )
+            pushed += result.pushed
+            skipped += result.skipped
+            blocked += result.blocked
+            failed += result.failed
+            errors.extend(result.errors)
+            status = "pushed" if result.pushed and not (result.failed or result.blocked) else "failed"
+            results[key] = status
+            if dry_run and status == "pushed":
+                validated_drafts[key] = key
             continue
         if progress:
             progress(f"{key}: pushing ({index}/{total})")
         try:
-            result = push_key(
-                jira_dir,
-                key,
-                jira_client,
-                dry_run=dry_run,
-                progress=progress,
+            status = push_key(
+                jira_dir, key, jira_client, dry_run=dry_run, progress=progress,
                 component_field=component_field_for(key) if component_field_for else component_field,
                 index_component_fields=index_component_fields,
             )
         except ShadowError as exc:
             failed += 1
-            error = str(exc)
-            errors.append(error)
+            errors.append(str(exc))
             results[key] = "failed"
             if progress:
-                progress(f"{key}: failed: {error}")
+                progress(f"{key}: failed: {exc}")
             continue
-        if result == "pushed":
+        if status == "pushed":
             pushed += 1
-        elif result == "blocked":
+        elif status == "blocked":
             blocked += 1
         else:
             skipped += 1
-        results[key] = result
+        results[key] = status
     return PushResult(pushed=pushed, skipped=skipped, blocked=blocked, failed=failed, errors=tuple(errors))
 
 
@@ -1462,6 +1448,7 @@ def push_drafts(
     progress: Progress | None = print,
     component_field: str = "components",
     index_component_fields: ComponentFields = None,
+    validated_parents: dict[str, str] | None = None,
 ) -> PushResult:
     """Create every selected draft in Jira, parents before children.
 
@@ -1475,7 +1462,7 @@ def push_drafts(
     selected = _order_drafts(jira_dir, [key.upper() for key in dict.fromkeys(keys)])
     pushed = skipped = blocked = failed = 0
     errors: list[str] = []
-    created: dict[str, str] = {}
+    created: dict[str, str] = dict(validated_parents or {})
     type_fields_cache: dict[str, dict[str, dict[str, object]]] = {}
     reporter_cache: dict[str, Any] = {}
     previously_pushed = pushed_draft_keys(jira_dir)
@@ -1494,7 +1481,7 @@ def push_drafts(
                 progress(f"{key}: blocked, project {project} is read-only")
             continue
         parent = _draft_parent(draft)
-        if parent and is_draft_key(parent):
+        if parent and is_draft_key(parent, jira_dir):
             if parent in created:
                 parent = created[parent]
             elif parent in previously_pushed:
@@ -1548,6 +1535,7 @@ def push_drafts(
                     progress(f"{real_key}: set {', '.join(sorted(deferred))} after create")
             except Exception as exc:  # noqa: BLE001 -- the issue exists; report, don't undo
                 error = f"{key}: created {real_key}, but setting {', '.join(sorted(deferred))} failed: {exc}"
+                failed += 1
                 errors.append(error)
                 if progress:
                     progress(error)

@@ -1282,3 +1282,61 @@ def test_synced_draft_project_issue_uses_shadow_and_allocator_skips_it(tmp_path:
     write_json(tmp_path / "drafts/DRAFT-1.json", {"key": "DRAFT-1", "fields": {"summary": "Unrelated"}})
     set_field(tmp_path, "DRAFT-1", "summary", "Still real")
     assert load_draft(tmp_path, "DRAFT-1")["fields"]["summary"] == "Unrelated"
+
+
+@pytest.mark.parametrize("valid_parent", [True, False])
+def test_dry_run_orders_draft_parent_and_existing_child_without_writing(tmp_path: Path, valid_parent: bool) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    parent = draft(jira_dir, type="Epic" if valid_parent else "Unavailable", summary="Parent")
+    set_field(jira_dir, "SAT-1", "parent", {"key": parent})
+    before = {p.relative_to(jira_dir): p.read_bytes() for p in jira_dir.rglob('*') if p.is_file()}
+    client = DraftJiraClient(updated=str(load_shadow(jira_dir, "SAT-1")["baseUpdated"]))
+
+    result = push_shadows(jira_dir, ["SAT-1", parent], client, dry_run=True, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == ((2, 0, 0) if valid_parent else (0, 1, 1))
+    assert client.created == [] and client.update_calls == []
+    assert before == {p.relative_to(jira_dir): p.read_bytes() for p in jira_dir.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize("failing_parent", [False, True])
+def test_draft_child_waits_for_existing_parent_shadow(tmp_path: Path, failing_parent: bool) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    set_field(jira_dir, "SAT-1", "type", "Epic")
+    key = draft(jira_dir, type="Story", summary="Child", parent="SAT-1")
+
+    class PromotionClient(DraftJiraClient):
+        promoted = False
+
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            if key == "SAT-1":
+                if failing_parent:
+                    raise RuntimeError("Promotion refused")
+                self.promoted = True
+            super().update_issue_field(key, fields, notify_users=notify_users)
+
+        def issue_create(self, fields: dict[str, Any]) -> dict[str, str]:
+            assert self.promoted, "child created before parent promotion"
+            return super().issue_create(fields)
+
+    client = PromotionClient(updated=str(load_shadow(jira_dir, "SAT-1")["baseUpdated"]))
+    result = push_shadows(jira_dir, [key, "SAT-1"], client, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == ((0, 1, 1) if failing_parent else (2, 0, 0))
+    assert len(client.created) == (0 if failing_parent else 1)
+
+
+def test_deferred_update_failure_marks_failure_and_retry_does_not_recreate(tmp_path: Path) -> None:
+    class RejectUpdate(DraftJiraClient):
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            raise RuntimeError("Version rejected")
+
+    key = draft(tmp_path, type="Story", summary="Child", fixVersion="missing")
+    client = RejectUpdate()
+    result = push_shadows(tmp_path, [key], client, progress=None)
+    assert result.failed == 1
+    assert result.pushed == 1
+    assert "created SAT-1000" in result.errors[0]
+    assert pushed_draft_keys(tmp_path)[key] == "SAT-1000"
+    push_shadows(tmp_path, [], client, progress=None)
+    assert len(client.created) == 1

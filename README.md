@@ -576,4 +576,6 @@ Draft pushing creates parents before children, records permanent Jira keys in
 `drafts/_pushed.json`, and rewrites local parent references before continuing.
 Dry runs validate create metadata without creating issues. Optional fields absent
 from the create screen are applied after creation. A failed post-create update is
-reported with the created key so retrying cannot create a second issue.
+reported as a push failure with the created key so retrying cannot create a second issue.
+Draft creation and existing-issue updates share one dependency order, including
+parent promotions. Dry runs validate these dependencies without changing local files.
