@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -59,7 +60,7 @@ def test_shadow_without_subcommand_shows_help_without_requiring_config(tmp_path:
     captured = capsys.readouterr()
     assert code == 0
     assert "Manage local-only Jira changes" in captured.out
-    assert "{set,unset,comment,status-change,diff,report,commit,status,push}" in captured.out
+    assert "{set,unset,comment,link,unlink,status-change,diff,report,commit,status,discard,push}" in captured.out
     assert "missing required configuration" not in captured.err
 
 
@@ -896,6 +897,27 @@ def test_shadow_status_change_sets_resolution(tmp_path: Path) -> None:
     assert shadow["statusChange"] == {"resolution": "Duplicate"}
 
 
+def test_shadow_link_and_unlink_stage_links(tmp_path: Path, capsys) -> None:
+    jira_dir = tmp_path / "jira"
+    write_json(jira_dir / "components/helm-chart/SAT-2/issue.json", {"key": "SAT-2", "fields": {}})
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(f'jira_dir = "{jira_dir}"\n')
+    base = ["--config", str(config_path), "shadow"]
+
+    assert main([*base, "link", "SAT-2", "SAT-1", "--type", "Duplicate"]) == 0
+    assert main([*base, "link", "SAT-2", "SAT-3", "--type", "Blocks", "--inward"]) == 0
+    assert main([*base, "status"]) == 0
+    assert main([*base, "unlink", "SAT-2", "SAT-3", "--type", "Blocks", "--inward"]) == 0
+
+    out = capsys.readouterr().out
+    assert "SAT-2: staged Duplicate link (outward) to SAT-1" in out
+    assert "links=2" in out
+    assert "SAT-2: dropped staged Blocks link (inward) to SAT-3" in out
+    shadow = load_shadow(jira_dir, "SAT-2")
+    assert shadow is not None
+    assert shadow["links"] == [{"type": "Duplicate", "direction": "outward", "key": "SAT-1", "state": "working"}]
+
+
 def test_view_reads_default_component_and_filter_from_config(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "jira-wb.conf"
     jira_dir = tmp_path / "jira"
@@ -1378,6 +1400,7 @@ def test_issue_create_creates_and_refreshes_local_issue(tmp_path: Path, capsys, 
             "SAT-749",
             "--priority",
             "High",
+            "--push",
         ]
     )
 
@@ -2393,3 +2416,144 @@ def test_background_full_refresh_preserves_retry_after_when_all_projects_fail(
     with pytest.raises(RuntimeError) as caught:
         syncer._full()
     assert retry_after_seconds(caught.value) == 900
+
+
+def _draft_config(tmp_path: Path) -> tuple[Path, Path]:
+    jira_dir = tmp_path / "jira"
+    config_path = tmp_path / "jira-wb.conf"
+    config_path.write_text(
+        "\n".join(
+            [
+                'project = "SAT"',
+                f'jira_dir = "{jira_dir}"',
+                'jira_url = "https://example.atlassian.net"',
+                'jira_email = "user@example.com"',
+                'jira_api_token = "token"',
+                'component_field = "customfield_10071"',
+            ]
+        )
+        + "\n"
+    )
+    return config_path, jira_dir
+
+
+def test_issue_create_stages_a_local_draft_by_default_without_contacting_jira(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    def no_jira(_config: object) -> object:
+        raise AssertionError("drafting must not build a Jira client")
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", no_jira)
+    config_path, jira_dir = _draft_config(tmp_path)
+    description = tmp_path / "desc.txt"
+    description.write_text("Line one\nLine two\n")
+
+    epic_code = main(["--config", str(config_path), "issue", "create", "--type", "Epic", "--summary", "Migrate"])
+    story_code = main(
+        [
+            "--config",
+            str(config_path),
+            "issue",
+            "create",
+            "--type",
+            "Story",
+            "--summary",
+            "Pilot",
+            "--parent",
+            "DRAFT-1",
+            "--component",
+            "iac-fluxcd",
+            "--priority",
+            "High",
+            "--description-file",
+            str(description),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert (epic_code, story_code) == (0, 0)
+    assert "drafted DRAFT-1: Migrate" in captured.out
+    assert "drafted DRAFT-2: Pilot" in captured.out
+    stored = json.loads((jira_dir / "drafts/DRAFT-2.json").read_text())
+    assert stored["project"] == "SAT"
+    assert stored["componentField"] == "customfield_10071"
+    assert stored["fields"] == {
+        "type": "Story",
+        "summary": "Pilot",
+        "description": "Line one\nLine two",  # surrounding whitespace trimmed, as the web form does
+        "component": "iac-fluxcd",
+        "parent": "DRAFT-1",
+        "priority": "High",
+    }
+
+
+def test_shadow_status_report_and_discard_handle_drafts(tmp_path: Path, capsys) -> None:
+    config_path, _ = _draft_config(tmp_path)
+    main(["--config", str(config_path), "issue", "create", "--type", "Epic", "--summary", "Migrate"])
+    main(["--config", str(config_path), "issue", "create", "--type", "Story", "--summary", "Pilot", "--parent", "DRAFT-1"])
+    capsys.readouterr()
+
+    assert main(["--config", str(config_path), "shadow", "status"]) == 0
+    status = capsys.readouterr().out
+    assert "DRAFT-1 working new SAT Epic: Migrate" in status
+    assert "DRAFT-2 working new SAT Story parent=DRAFT-1: Pilot" in status
+
+    assert main(["--config", str(config_path), "shadow", "report"]) == 0
+    report = capsys.readouterr().out
+    assert "DRAFT-2 (new SAT issue, working)" in report
+    assert "+ parent: DRAFT-1" in report
+
+    assert main(["--config", str(config_path), "shadow", "discard", "DRAFT-1"]) == 1
+    assert "parent of draft(s) DRAFT-2" in capsys.readouterr().err
+    assert main(["--config", str(config_path), "shadow", "discard", "DRAFT-2", "DRAFT-1"]) == 0
+    assert main(["--config", str(config_path), "shadow", "status"]) == 0
+    assert "no local shadow changes" in capsys.readouterr().out
+
+
+def test_shadow_discard_refuses_a_real_issue_key(tmp_path: Path, capsys) -> None:
+    config_path, _ = _draft_config(tmp_path)
+
+    assert main(["--config", str(config_path), "shadow", "discard", "SAT-1"]) == 1
+    assert "SAT-1 is not a draft" in capsys.readouterr().err
+
+
+def test_issue_create_push_refuses_a_draft_parent(tmp_path: Path, capsys, monkeypatch) -> None:
+    def no_jira(_config: object) -> object:
+        raise AssertionError("must fail before contacting Jira")
+
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", no_jira)
+    config_path, _ = _draft_config(tmp_path)
+
+    code = main(
+        ["--config", str(config_path), "issue", "create", "--type", "Story", "--summary", "x", "--parent", "DRAFT-1", "--push"]
+    )
+
+    assert code == 1
+    assert "parent DRAFT-1 is a draft with no Jira key yet" in capsys.readouterr().err
+
+
+def test_issue_create_push_and_dry_run_are_mutually_exclusive(tmp_path: Path, capsys) -> None:
+    config_path, _ = _draft_config(tmp_path)
+
+    with pytest.raises(SystemExit):
+        main(["--config", str(config_path), "issue", "create", "--summary", "x", "--push", "--dry-run"])
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_shadow_push_dry_run_summary_says_nothing_was_sent(tmp_path: Path, capsys, monkeypatch) -> None:
+    from test_shadow import DraftJiraClient
+
+    client = DraftJiraClient()
+    monkeypatch.setattr(jira_workbench.cli, "jira_api_client", lambda _config: client)
+    config_path, jira_dir = _draft_config(tmp_path)
+    main(["--config", str(config_path), "issue", "create", "--type", "Epic", "--summary", "Migrate"])
+    capsys.readouterr()
+
+    code = main(["--config", str(config_path), "shadow", "push", "--dry-run"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "dry-run summary (nothing sent to Jira): would push=1" in out
+    assert "push summary: pushed" not in out
+    assert client.created == []
+    assert (jira_dir / "drafts/DRAFT-1.json").exists()
