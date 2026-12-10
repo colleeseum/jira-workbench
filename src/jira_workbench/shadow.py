@@ -461,7 +461,7 @@ def plain_text_adf(value: str) -> dict[str, Any]:
     }
 
 
-def user_payload(jira_dir: Path, value: Any) -> Any:
+def user_payload(jira_dir: Path, value: Any, *, project: str | None = None) -> Any:
     text = str(value).strip()
     if not text or text == "(unassigned)":
         return None
@@ -470,7 +470,12 @@ def user_payload(jira_dir: Path, value: Any) -> Any:
     # isn't assignee/reporter on any synced issue yet, so the issue scan
     # below can't resolve them -- and an unresolved display name sent as an
     # accountId is rejected by Jira ("Specify a valid value for assignee").
-    for path in sorted((jira_dir / "meta").glob("*/assignees.json")):
+    paths = [jira_dir / "meta" / project / "assignees.json"] if project else sorted(
+        (jira_dir / "meta").glob("*/assignees.json")
+    )
+    for path in paths:
+        if not path.exists():
+            continue
         cache = read_json(path)
         users = cache.get("assignees") if isinstance(cache, dict) else None
         for user in users if isinstance(users, list) else []:
@@ -481,6 +486,8 @@ def user_payload(jira_dir: Path, value: Any) -> Any:
                 return {"accountId": account_id}
     for path in (jira_dir / "components").glob("*/*/issue.json"):
         issue = read_json(path)
+        if project and issue_project_key(issue) != project:
+            continue
         fields = issue.get("fields") if isinstance(issue, dict) else {}
         if not isinstance(fields, dict):
             continue
@@ -505,11 +512,11 @@ def api_field_name(field: str) -> str:
     return "issuetype" if field == "type" else field
 
 
-def api_field_value(jira_dir: Path, field: str, value: Any) -> Any:
+def api_field_value(jira_dir: Path, field: str, value: Any, *, project: str | None = None) -> Any:
     if field == "type" and isinstance(value, str):
         return {"name": value}
     if field == "assignee":
-        return user_payload(jira_dir, value)
+        return user_payload(jira_dir, value, project=project)
     return value
 
 
@@ -877,8 +884,9 @@ def push_key(
                     )
                 except Exception as exc:
                     raise jira_update_error(key, resolution_fields, exc) from exc
+        project = issue_project_key(read_json(issue_path(jira_dir, key)))
         update_fields = {
-            api_field_name(field): api_field_value(jira_dir, field, value)
+            api_field_name(field): api_field_value(jira_dir, field, value, project=project)
             for field, value in fields.items()
             if field != "status" and (field != "parent" or value is not None)
         }

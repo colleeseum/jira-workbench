@@ -5822,12 +5822,12 @@ def create_app(jira_dir: Path, config: WorkbenchConfig, config_path: Path | None
                 priority=priority_value or None,
                 fix_version=version_value or None,
                 labels=label_values or None,
-                assignee=user_payload(jira_dir, assignee_value) if assignee_value else None,
+                assignee=user_payload(jira_dir, assignee_value, project=project) if assignee_value else None,
                 create_fields=create_fields,
                 # The form defaults the reporter to the current user's
                 # display name; resolve that to their real accountId even
                 # when they never appear on a synced issue.
-                reporter=(current_user_payload(client, reporter) or user_payload(jira_dir, reporter))
+                reporter=(current_user_payload(client, reporter) or user_payload(jira_dir, reporter, project=project))
                 if reporter.strip()
                 else None,
             )

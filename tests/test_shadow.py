@@ -913,3 +913,37 @@ def test_user_payload_resolves_a_project_member_not_on_any_synced_issue(tmp_path
 
     assert user_payload(tmp_path, "Elena Smith") == {"accountId": "712020:abc"}
     assert user_payload(tmp_path, "(unassigned)") is None
+
+
+@pytest.mark.parametrize('cached', [True, False])
+def test_user_payload_scopes_duplicate_display_names_to_target_project(tmp_path: Path, cached: bool) -> None:
+    from jira_workbench.shadow import user_payload
+    from jira_workbench.sync import write_json
+
+    for project, account_id in [('AAA', 'other-id'), ('SAT', 'target-id')]:
+        user = {'accountId': account_id, 'displayName': 'Same Name'}
+        if cached:
+            write_json(tmp_path / f'meta/{project}/assignees.json', {'assignees': [user]})
+        else:
+            write_json(tmp_path / f'components/example/{project}-1/issue.json', {
+                'key': f'{project}-1', 'fields': {'project': {'key': project}, 'assignee': user},
+            })
+
+    assert user_payload(tmp_path, 'Same Name', project='SAT') == {'accountId': 'target-id'}
+
+
+def test_push_resolves_assignee_in_the_issues_project(tmp_path: Path) -> None:
+    from jira_workbench.sync import write_json
+
+    jira_dir = synced_jira_dir(tmp_path)
+    for project, account_id in [('AAA', 'other-id'), ('SAT', 'target-id')]:
+        write_json(jira_dir / f'meta/{project}/assignees.json', {
+            'assignees': [{'accountId': account_id, 'displayName': 'Same Name'}],
+        })
+    set_field(jira_dir, 'SAT-1', 'assignee', 'Same Name')
+    client = PushJiraClient("2026-07-20T00:00:01.000+0000")
+
+    result = push_shadows(jira_dir, ['SAT-1'], client)
+
+    assert result.pushed == 1
+    assert client.update_calls == [('SAT-1', {'assignee': {'accountId': 'target-id'}}, False)]

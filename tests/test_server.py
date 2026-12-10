@@ -7094,3 +7094,21 @@ def test_post_meta_label_rename_only_touches_the_selected_project(
     assert pushed_keys == {"SAT-1"}
     assert load_shadow(tmp_path, "OPS-1") is None
     assert read_json(tmp_path / "components/ops/OPS-1/issue.json")["fields"]["labels"] == ["urgent"]
+
+
+def test_post_new_issue_resolves_assignee_from_target_projects_roster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _synced_client(tmp_path, _pushable_config())
+    create_client = CreateIssueJiraClient({'Task': {'summary': {}, 'description': {}, 'assignee': {}}})
+    monkeypatch.setattr(jira_workbench.service, 'jira_api_client', lambda _config: create_client)
+    for project, account_id in [('AAA', 'other-id'), ('SAT', 'target-id')]:
+        write_json(tmp_path / f'meta/{project}/assignees.json', {
+            'assignees': [{'accountId': account_id, 'displayName': 'Same Name'}],
+        })
+    response = client.post('/items/new', data={
+        'project': 'SAT', 'type': 'Task', 'summary': 'Example', 'description': 'Synthetic',
+        'assignee': 'Same Name',
+    }, follow_redirects=False)
+    assert response.status_code == 303
+    assert create_client.created_fields['assignee'] == {'accountId': 'target-id'}

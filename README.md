@@ -434,6 +434,9 @@ There's no OAuth app registration, no client secret, and no browser flow involve
 
 ## Local shadow workflow
 
+Assignee and reporter names resolve within the target project, using its refreshed
+member cache before synced issues. Explicit account IDs remain supported.
+
 Shadow changes are local-only until pushed. They are stored beside each synced issue in `shadow.json`; `issue.json` remains the last synced Jira snapshot. After a successful push, Jira Workbench removes `shadow.json`.
 
 Set a local field:
