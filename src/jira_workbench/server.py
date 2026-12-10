@@ -79,12 +79,16 @@ from .service import (
 from .shadow import (
     ShadowError,
     add_comment,
+    all_draft_keys,
+    create_draft,
     delete_comment,
     delete_shadow,
+    discard_draft,
     edit_comment,
     field_value,
     is_local_comment_id,
     issue_path,
+    load_draft,
     load_shadow,
     push_shadows,
     refresh_local_issue_after_push,
@@ -2348,12 +2352,18 @@ def render_items_page(
     # directly -- a plain confirm() dialog doesn't actually show you what
     # you're about to push, only that you're about to push *something*.
     push_all_button_html = ""
-    if modified_keys:
+    draft_count = len(all_draft_keys(jira_dir))
+    if modified_keys or draft_count:
         review_href = f"/items/push-review?{urlencode({'return_to': return_to_url})}"
+        parts = []
+        if modified_keys:
+            parts.append(f"{len(modified_keys)} modified")
+        if draft_count:
+            parts.append(f"{draft_count} draft{'s' if draft_count != 1 else ''}")
         push_all_button_html = (
             f'<a href="{review_href}" class="btn btn-primary" style="text-decoration: none;" '
-            f'title="Review every locally modified issue before pushing">'
-            f"Review &amp; push {len(modified_keys)} modified</a>"
+            f'title="Review every locally modified issue and draft before pushing">'
+            f"Review &amp; push {' + '.join(parts)}</a>"
         )
     body = f"""
         <header>
@@ -4829,9 +4839,51 @@ def render_issue_create_page(
       title="Selecting a Type reloads the form to show that type's own fields; this button actually creates the issue">
       Create issue
     </button>
+    <button type="submit" formmethod="post" formaction="/items/new" name="action" value="draft"
+      onclick="return jiraWbValidateRequired(this.form)"
+      title="Stage it locally as DRAFT-n instead: nothing is sent to Jira until you review and push">
+      Save as draft
+    </button>
     {ICON_SELECT_SCRIPT}
     """
     return page(body, title="New issue - Jira Workbench", active_nav="items")
+
+
+_DRAFT_REVIEW_FIELDS = (
+    ("type", "Type"),
+    ("parent", "Parent"),
+    ("component", "Component"),
+    ("priority", "Priority"),
+    ("fixVersion", "Fix version"),
+    ("labels", "Labels"),
+    ("assignee", "Assignee"),
+)
+
+
+def _draft_review_html(draft: dict[str, Any], return_to: str) -> str:
+    """A draft on the push-review page: every field is new, so it's a plain
+    field list rather than a before/after diff, plus a Discard button."""
+    key = str(draft.get("key") or "")
+    fields = as_dict(draft.get("fields"))
+    rows = []
+    for field, label in _DRAFT_REVIEW_FIELDS:
+        value = fields.get(field)
+        if value in (None, "", []):
+            continue
+        text = ", ".join(value) if isinstance(value, list) else str(value)
+        rows.append(f"<tr><th>{html.escape(label)}</th><td>{html.escape(text)}</td></tr>")
+    description = str(fields.get("description") or "")
+    description_html = f"<pre>{html.escape(description)}</pre>" if description else ""
+    summary = f"{key} — new {draft.get('project')} issue: {fields.get('summary') or ''}"
+    return f"""<details class="local-diff draft" open><summary>{html.escape(summary)}</summary>
+      <table class="draft-fields">{"".join(rows)}</table>
+      {description_html}
+      <form method="post" action="/items/drafts/{html.escape(key)}/discard"
+        onsubmit="return confirm('Discard draft {html.escape(key)}?')">
+        <input type="hidden" name="return_to" value="{html.escape(return_to)}">
+        <button type="submit" class="btn">Discard draft</button>
+      </form>
+    </details>"""
 
 
 def _boards_rows(boards: list[dict[str, Any]]) -> str:
@@ -6137,6 +6189,7 @@ def create_app(
         return_to: str = Form(""),
         board: str = Form(""),
         target_scope: str = Form(""),
+        action: str = Form(""),
     ) -> RedirectResponse:
         def back_to_form(message: str) -> RedirectResponse:
             params = {
@@ -6177,6 +6230,36 @@ def create_app(
         parent_value = _strip_sentinel(parent, "(none)")
         assignee_value = _strip_sentinel(assignee, "(unassigned)")
         label_values = comma_parts(labels)
+
+        if action == "draft":
+            # Staged locally only: no Jira call here at all. Whether the
+            # type accepts each field is checked against Jira's create
+            # metadata when the draft is pushed (or push-validated).
+            try:
+                draft = create_draft(
+                    jira_dir,
+                    project=project,
+                    fields={
+                        "type": type,
+                        "summary": summary,
+                        "description": description,
+                        "component": component_value,
+                        "fixVersion": version_value,
+                        "priority": priority_value,
+                        "parent": parent_value,
+                        "labels": label_values,
+                        "assignee": assignee_value,
+                    },
+                    component_field=component_field,
+                )
+            except ShadowError as exc:
+                return back_to_form(str(exc))
+            params = {
+                "flash": f"{draft['key']} saved as a draft; it is not in Jira until pushed",
+                "flash_kind": "success",
+                "return_to": return_to or "/",
+            }
+            return RedirectResponse(url=f"/items/push-review?{urlencode(params)}", status_code=303)
 
         try:
             _, client = api_client_from_config(project, config.jira_url, config.jira_email, config.jira_api_token)
@@ -6291,7 +6374,9 @@ def create_app(
     # swallowed by the "{key}" path parameter (matching key="push-review")
     # before ever reaching this route, same reason "/items/new" is too.
     @app.get("/items/push-review", response_class=HTMLResponse)
-    def push_review_page(return_to: str | None = None) -> str:
+    def push_review_page(
+        return_to: str | None = None, flash: str | None = None, flash_kind: str | None = None
+    ) -> str:
         # The Items list's "Review & push N modified" link lands here
         # first -- every locally modified issue's own diff, reviewed
         # before the actual push happens on this page's own confirm.
@@ -6315,24 +6400,39 @@ def create_app(
             label = f"{key} — {summary_text}" if summary_text else key
             diff_html = _human_friendly_diff_html(jira_dir, config, key)
             sections.append(f'<details class="local-diff" open><summary>{html.escape(label)}</summary>{diff_html}</details>')
+        draft_keys = all_draft_keys(jira_dir)
+        for key in draft_keys:
+            draft = load_draft(jira_dir, key)
+            if draft is not None:
+                sections.append(_draft_review_html(draft, return_to_value))
+        total = len(keys) + len(draft_keys)
         push_form = ""
-        if keys:
+        if total:
             push_form = f"""
             <form method="post" action="/items/push-all"
-              onsubmit="return confirm('Push {len(keys)} issue(s) to Jira now?') && jiraWbPending(this, 'Pushing {len(keys)} issue(s)…')">
+              onsubmit="return confirm('Push {total} item(s) to Jira now? Drafts are created as new issues.') && jiraWbPending(this, 'Pushing {total} item(s)…')">
               <input type="hidden" name="return_to" value="{html.escape(return_to_value)}">
-              <button type="submit" class="btn btn-primary">Push {len(keys)} to Jira</button>
+              <button type="submit" class="btn btn-primary">Push {total} to Jira</button>
             </form>
             """
+        flash_html = ""
+        if flash:
+            flash_html = f'<p class="flash flash-{html.escape(flash_kind or "success")}">{html.escape(flash)}</p>'
+        draft_note = (
+            f" {len(draft_keys)} draft(s) will be created as new issues, parents before children."
+            if draft_keys
+            else ""
+        )
         body = f"""
         <header>
           <p><a href="{html.escape(return_to_value)}">Back to items</a></p>
           <h1>Review changes before pushing</h1>
-          <p>{len(keys)} locally modified issue(s) will be pushed to Jira.</p>
+          <p>{len(keys)} locally modified issue(s) will be pushed to Jira.{draft_note}</p>
+          {flash_html}
         </header>
         {"".join(sections) or "<p>Nothing to push.</p>"}
         {push_form}
-        {PUSH_PENDING_SCRIPT if keys else ""}
+        {PUSH_PENDING_SCRIPT if total else ""}
         """
         return page(body, title="Review changes - Jira Workbench", active_nav="items", form_wrapped=False)
 
@@ -6712,6 +6812,16 @@ def create_app(
             return _redirect_to_item(key, flash=f"{key}: pushed to Jira")
         return _redirect_to_item(key, flash=f"{key}: nothing to push")
 
+    @app.post("/items/drafts/{key}/discard", dependencies=[Depends(_require_same_origin)])
+    def post_discard_draft(key: str, return_to: str = Form("")) -> RedirectResponse:
+        try:
+            discard_draft(jira_dir, key)
+            params = {"flash": f"{key} discarded", "flash_kind": "success"}
+        except ShadowError as exc:
+            params = {"flash": str(exc), "flash_kind": "error"}
+        params["return_to"] = return_to or "/"
+        return RedirectResponse(url=f"/items/push-review?{urlencode(params)}", status_code=303)
+
     @app.post("/items/push-all", dependencies=[Depends(_require_same_origin)])
     def post_push_all_modified(return_to: str = Form("")) -> RedirectResponse:
         # The Items list's own "Push N modified" button (see
@@ -6735,6 +6845,10 @@ def create_app(
             project = issue_project_key(detail["issue"])
             if project:
                 keys_by_project.setdefault(project, []).append(key)
+        for key in all_draft_keys(jira_dir):
+            draft = load_draft(jira_dir, key)
+            if draft is not None and draft.get("project"):
+                keys_by_project.setdefault(str(draft["project"]), []).append(key)
 
         if not keys_by_project:
             return redirect("Nothing to push", "success")
