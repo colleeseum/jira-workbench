@@ -5,6 +5,7 @@ import json
 import re
 import threading
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote_plus
 
 import pytest
@@ -7126,6 +7127,46 @@ def test_items_page_bulk_edit_assignee_options_exclude_ex_members(tmp_path: Path
     assert "Al Baker" not in bulk_select
 
 
+class _FakeBackgroundSync:
+    def __init__(self) -> None:
+        self.touches = 0
+
+    def touch(self) -> None:
+        self.touches += 1
+
+    def status(self) -> dict[str, Any]:
+        return {"enabled": True, "state": "idle", "changesTotal": 0}
+
+
+def test_sync_status_reports_disabled_without_watch(tmp_path: Path) -> None:
+    client = _synced_client(tmp_path)
+
+    assert client.get("/api/sync/status").json() == {"enabled": False}
+    assert 'id="sync-status"' not in client.get("/").text
+
+
+def test_watch_mode_shows_status_chip_and_only_real_requests_count_as_activity(tmp_path: Path) -> None:
+    sync_project(
+        SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path), FakeJiraClient(), progress=None
+    )
+    background = _FakeBackgroundSync()
+    client = TestClient(
+        create_app(
+            tmp_path,
+            WorkbenchConfig(projects=(ProjectSettings(key="SAT", default=True, component_field="customfield_10071"),)),
+            background_sync=background,
+        )
+    )
+
+    assert client.get("/api/sync/status").json()["enabled"] is True
+    assert background.touches == 0  # the chip's own poll keeps nothing awake
+
+    response = client.get("/")
+    assert background.touches == 1
+    assert 'id="sync-status"' in response.text
+    assert "/api/sync/status" in response.text
+
+
 def test_items_page_assignee_filter_assigned_matches_anyone(tmp_path: Path) -> None:
     _write_two_assignee_issues(tmp_path)
     write_json(
@@ -7185,3 +7226,46 @@ def test_assigned_filter_stays_selected_when_no_issues_have_an_assignee(tmp_path
     assert 'value="(assigned)" checked' in checklist
     assigned_row = checklist[checklist.index('value="(assigned)"'):]
     assert '<span class="count">0</span>' in assigned_row[:assigned_row.index('</label>')]
+
+
+def test_web_shadow_edit_waits_for_concurrent_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from jira_workbench import sync
+    from jira_workbench.shadow import set_field
+    from jira_workbench.sync import sync_lock
+
+    client = _synced_client(tmp_path)
+    set_field(tmp_path, 'SAT-1', 'summary', 'Earlier edit')
+    snapshot_read, finish_refresh, editing, edited = (threading.Event() for _ in range(4))
+    original_read = sync.read_json
+    def read(path: Path) -> Any:
+        value = original_read(path)
+        if path.name == 'shadow.json' and threading.current_thread().name.startswith('refresh-test'):
+            snapshot_read.set()
+            assert finish_refresh.wait(5)
+        return value
+    monkeypatch.setattr(sync, 'read_json', read)
+    def refresh() -> None:
+        with sync_lock(tmp_path):
+            existing = sync.find_existing_issue(tmp_path / 'components', 'SAT-1')
+            issue = FakeJiraClient().get_issue('SAT-1')
+            sync.write_synced_issue(tmp_path / 'components', FakeJiraClient(), 'SAT-1', issue,
+                                    'customfield_10071', existing)
+    def edit() -> Any:
+        editing.set()
+        response = client.post('/items/SAT-1/fields', data={'field': 'summary', 'value': 'Latest edit'},
+                               follow_redirects=False)
+        edited.set()
+        return response
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='refresh-test') as refresher:
+        refreshing = refresher.submit(refresh)
+        assert snapshot_read.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as editor:
+            request = editor.submit(edit)
+            assert editing.wait(5)
+            waited = not edited.wait(.2)
+            finish_refresh.set()
+            refreshing.result(5)
+            assert request.result(5).status_code == 303
+    assert waited
+    assert load_shadow(tmp_path, 'SAT-1')['fields']['summary'] == 'Latest edit'
