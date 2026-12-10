@@ -312,6 +312,15 @@ roadmap. It shows:
   epics can interleave without moving a task ahead of its blocker. Parents
   outside the board appear dimmed. Epics provide context rather than numbered work.
 
+Select one or more **Versions** to plan work for those fix versions; tasks
+assigned to any selected version are included once, even when they have several
+fix versions. **All versions** clears the selection, and **No version** shows
+unassigned work. Parent context and open blockers outside the selected versions
+remain visible, while numbered tasks stay within the version selection. Version
+choices use the selected board's cached project versions and observed issue
+versions, including released versions. Changing Board or Show done preserves
+your version selection.
+
 Pick the board from the page (it defaults to `[view].board`). Boards with the
 same name show their Jira IDs so each remains selectable. Missing rank data or
 unsupported board filters are indicated on the page. Tick **Show

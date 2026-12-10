@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .jql import evaluate_predicate
-from .view import display_name, is_epic_item, issue_key_sort_key
+from .view import VIRTUAL_NONE, display_name, is_epic_item, issue_key_sort_key
 
 
 @dataclass(frozen=True)
@@ -202,14 +202,35 @@ def _open_blockers(item: dict[str, Any], by_key: dict[str, dict[str, Any]]) -> l
     return blockers
 
 
+def item_versions(item: dict[str, Any]) -> list[str]:
+    """All effective fix versions, including the single-value cache fallback."""
+    values = item.get("fixVersions")
+    names = [display_name(value).strip() for value in values] if isinstance(values, list) else []
+    if not any(names):
+        names = [display_name(item.get("fixVersion")).strip()]
+    return list(dict.fromkeys(name for name in names if name))
+
+
+
 def build_roadmap(
-    all_items: list[dict[str, Any]], board: dict[str, Any], *, include_done: bool = False
+    all_items: list[dict[str, Any]], board: dict[str, Any], *, include_done: bool = False,
+    versions: list[str] | None = None,
 ) -> Roadmap:
     """The roadmap tree for one cached Jira board. `all_items` is every
     synced item (used to find the board's issues, their parents, and the
     state of blockers that aren't on the board)."""
     by_key = {display_name(item.get("key")): item for item in all_items if item.get("source", "jira") == "jira"}
-    ranked = [item for item in board_rank_order(all_items, board) if include_done or not is_done(item)]
+    selected_versions = {version.strip().casefold() for version in versions or [] if version.strip()}
+
+    def matches_versions(item: dict[str, Any]) -> bool:
+        actual = {name.casefold() for name in item_versions(item)}
+        return (
+            not selected_versions or bool(actual & selected_versions)
+            or (not actual and VIRTUAL_NONE.casefold() in selected_versions)
+        )
+
+    ranked = [item for item in board_rank_order(all_items, board)
+              if (include_done or not is_done(item)) and matches_versions(item)]
     ordered, cycle = work_order(ranked, by_key)
 
     nodes: dict[str, RoadmapNode] = {}

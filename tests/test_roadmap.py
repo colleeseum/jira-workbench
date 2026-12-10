@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from jira_workbench.roadmap import Blocker, board_rank_order, build_roadmap, work_order
 
 BOARD = "Team board"
@@ -219,3 +221,42 @@ def test_deep_parent_context_does_not_hit_python_recursion_limit() -> None:
     parents, task = rows[0]
     assert len(parents) == 1199
     assert task.key == "T-0"
+
+
+@pytest.mark.parametrize("selected,expected", [
+    (["v1"], ["A", "C"]), (["v2"], ["B", "C"]),
+    (["v1", "v2"], ["A", "B", "C"]), ([], ["A", "B", "C", "D"]),
+    (["(none)"], ["D"]), (["missing"], []), (["V2"], ["B", "C"]),
+])
+def test_version_selection_matches_any_assigned_version_once(selected: list[str], expected: list[str]) -> None:
+    from jira_workbench.roadmap import ordered_work
+
+    items = [_item("A") | {"fixVersions": ["v1"]}, _item("B") | {"fixVersion": "v2"},
+             _item("C") | {"fixVersions": ["v1", "v2"], "fixVersion": "v1"}, _item("D")]
+    roadmap = build_roadmap(items, _board(["A", "B", "C", "D"]), versions=selected)
+    assert [node.key for _, node in ordered_work(roadmap)] == expected
+    assert roadmap.count == len(expected)
+
+
+def test_version_scope_preserves_parent_and_external_blocker_context() -> None:
+    from jira_workbench.roadmap import ordered_work
+
+    items = [_item("E", type_="Epic") | {"fixVersions": ["later"]},
+             _item("A", parent="E", blocked_by=["B"]) | {"fixVersions": ["v1"]},
+             _item("B") | {"fixVersions": ["v2"]}]
+    rows = ordered_work(build_roadmap(items, _board(["A", "B", "E"]), versions=["v1"]))
+    assert len(rows) == 1
+    parents, node = rows[0]
+    assert [(p.key, p.context) for p in parents] == [("E", True)]
+    assert node.key == "A" and node.position == 1
+    assert [b.key for b in node.blockers] == ["B"]
+
+
+def test_version_filter_keeps_dependency_order_and_show_done_behavior() -> None:
+    from jira_workbench.roadmap import ordered_work
+
+    items = [_item("A", blocked_by=["B"]) | {"fixVersions": ["v1", "v2"]},
+             _item("B") | {"fixVersions": ["v2"]}, _item("C", done=True) | {"fixVersions": ["v1"]}]
+    board = _board(["A", "C", "B"])
+    assert [n.key for _, n in ordered_work(build_roadmap(items, board, versions=["v2"]))] == ["B", "A"]
+    assert [n.key for _, n in ordered_work(build_roadmap(items, board, versions=["v1"], include_done=True))] == ["A", "C"]

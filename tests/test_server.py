@@ -7946,3 +7946,62 @@ def test_roadmap_escapes_issue_and_board_content() -> None:
     assert '<img src=x' not in text
     assert '&lt;script&gt;' in text
     assert '&lt;img src=x' in text
+
+
+def test_roadmap_version_picker_filters_multiple_versions_and_preserves_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_roadmap import _item
+
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1", "SAT-2", "SAT-3", "SAT-4"])])
+    items = [_item("SAT-1") | {"project": "SAT", "fixVersions": ["v1"]},
+             _item("SAT-2") | {"project": "SAT", "fixVersions": ["v2"]},
+             _item("SAT-3") | {"project": "SAT", "fixVersions": ["v1", "v2"]},
+             _item("SAT-4") | {"project": "SAT", "fixVersions": ["v3"]}]
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: items)
+    from jira_workbench.metadata import cache_versions
+    cache_versions(tmp_path, "SAT", [{"id": "101", "name": "Future"}, {"id": "102", "name": "Released", "released": True}])
+    cache_versions(tmp_path, "OTHER", [{"id": "201", "name": "Other project only"}])
+    response = client.get("/roadmap", params=[("board", "32"), ("done", "1"), ("fixVersion", "v1"), ("fixVersion", "v2")])
+    assert response.status_code == 200
+    text = response.text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', text, re.S) == ["SAT-1", "SAT-2", "SAT-3"]
+    assert 'name="fixVersion" value="v1" checked' in text
+    assert 'name="fixVersion" value="v2" checked' in text
+    assert 'name="done" value="1" onchange="this.form.submit()" checked' in text
+    assert '<option value="32" selected>' in text
+    assert 'href="/roadmap?board=32&amp;done=1">All versions</a>' in text
+    assert "Future" in text and "Released" in text
+    assert "Other project only" not in text
+    assert "Versions: v1, v2" in text
+    single = client.get("/roadmap", params={"board": "32", "fixVersion": "v2"}).text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', single, re.S) == ["SAT-2", "SAT-3"]
+
+
+def test_roadmap_unversioned_and_unknown_selection_have_clear_empty_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_roadmap import _item
+
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1", "SAT-2"])])
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: [
+        _item("SAT-1") | {"project": "SAT", "fixVersions": ["v1"]},
+        _item("SAT-2") | {"project": "SAT"},
+    ])
+    text = client.get("/roadmap", params={"fixVersion": "(none)"}).text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', text, re.S) == ["SAT-2"]
+    assert '> No version</label>' in text
+    text = client.get("/roadmap", params={"fixVersion": "not-on-this-board"}).text
+    assert "No open tasks match the selected versions on this board" in text
+    assert 'value="not-on-this-board" checked' in text
+
+
+def test_roadmap_version_names_with_commas_and_html_are_kept_whole_and_escaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_roadmap import _item
+
+    version = 'Release, <img src=x onerror="bad()"> & green'
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1"])])
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: [
+        _item("SAT-1") | {"project": "SAT", "fixVersions": [version]},
+    ])
+    text = client.get("/roadmap", params={"fixVersion": version}).text
+    assert '<img src=x' not in text
+    assert '&lt;img src=x' in text and '&amp; green' in text
+    assert 'value="Release, &lt;img src=x onerror=&quot;bad()&quot;&gt; &amp; green" checked' in text
+    assert 'href="/items/SAT-1"' in text

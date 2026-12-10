@@ -60,7 +60,7 @@ from .metadata import (
     version_name,
     with_board_settings,
 )
-from .roadmap import Roadmap, RoadmapNode, build_roadmap, ordered_work
+from .roadmap import Roadmap, RoadmapNode, board_rank_order, build_roadmap, item_versions, ordered_work
 from .service import (
     LabelBulkEditResult,
     add_meta_component,
@@ -5498,6 +5498,12 @@ def _assistant_poll_script(conversation_id: str) -> str:
 
 ROADMAP_STYLE = """
 <style>
+  .roadmap-version-picker { position: relative; }
+  .roadmap-version-picker summary { cursor: pointer; }
+  .roadmap-version-picker fieldset { position: absolute; z-index: 2; background: Canvas;
+    min-width: 260px; max-width: 80vw; max-height: 55vh; overflow: auto; padding: 12px; }
+  .roadmap-version-picker label { display: block; padding: 4px 0; }
+  .roadmap-version-values { font-size: .8em; opacity: .8; }
   .roadmap-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .roadmap-tree, .roadmap-tree ul { list-style: none; margin: 0; padding-left: 0; }
   .roadmap-parents { padding: 8px 0 0 3.2em; font-size: .8em; opacity: .7; }
@@ -5533,6 +5539,11 @@ def _roadmap_node_html(node: RoadmapNode, parents: list[RoadmapNode] | None = No
     )
     assignee = display_name(item.get("assignee"))
     assignee_html = _avatar_span(assignee, str(item.get("assigneeAvatarUrl") or "")) if not node.context else ""
+    versions = item_versions(item)
+    versions_html = (
+        f'<span class="roadmap-version-values">Versions: {html.escape(", ".join(versions))}</span>'
+        if versions else ""
+    )
     blocked_html = ""
     if node.blockers:
         links = ", ".join(
@@ -5553,7 +5564,7 @@ def _roadmap_node_html(node: RoadmapNode, parents: list[RoadmapNode] | None = No
         f"{_type_icon_cell(display_name(item.get('type')))}"
         f'<a href="/items/{quote(key)}">{html.escape(key)}</a>'
         f'<span class="roadmap-summary">{html.escape(display_name(item.get("summary")))}</span>'
-        f"{status_html}{assignee_html}{blocked_html}{cycle_html}"
+        f"{status_html}{assignee_html}{versions_html}{blocked_html}{cycle_html}"
         f"{context_note if node.context else ''}"
         "</div>"
     )
@@ -5577,6 +5588,8 @@ def render_roadmap_page(
     include_done: bool,
     message: str | None = None,
     warning: str | None = None,
+    version_choices: list[str] | None = None,
+    selected_versions: list[str] | None = None,
 ) -> str:
     """Read-only: the selected board's issues in the order to work on
     them (see roadmap.build_roadmap), with parent context on each task."""
@@ -5588,8 +5601,31 @@ def render_roadmap_page(
         f'{" (#" + html.escape(str(entry["id"])) + ")" if names.count(str(entry["name"])) > 1 else ""}</option>'
         for entry in boards
     )
+    selected_versions = selected_versions or []
+    choices = sorted(set(version_choices or []) | set(selected_versions), key=str.casefold)
+    selected_names = {name.casefold() for name in selected_versions}
+    version_checks = "".join(
+        f'<label><input type="checkbox" name="fixVersion" value="{html.escape(name)}"'
+        f'{" checked" if name.casefold() in selected_names else ""}> '
+        f'{html.escape("No version" if name == VIRTUAL_NONE else name)}</label>'
+        for name in choices
+    )
+    clear_params = {"board": board} if board else {}
+    if include_done:
+        clear_params["done"] = "1"
+    clear_url = "/roadmap" + ("?" + urlencode(clear_params) if clear_params else "")
+    version_summary = f"Versions: {len(selected_versions)} selected" if selected_versions else "Versions: All"
+    versions_control = (
+        '<details class="roadmap-version-picker">'
+        f'<summary>{html.escape(version_summary)}</summary>'
+        '<fieldset><legend>Select one or more versions</legend>'
+        f'{version_checks or "<p>No cached versions on this board.</p>"}'
+        '<button type="submit">Apply versions</button> '
+        f'<a href="{html.escape(clear_url)}">All versions</a></fieldset></details>'
+    )
     controls = (
         '<div class="roadmap-controls">'
+        f'{versions_control}'
         f'<label>Board <select name="board" onchange="this.form.submit()">{board_options}</select></label>'
         '<label><input type="checkbox" name="done" value="1" onchange="this.form.submit()"'
         f'{" checked" if include_done else ""}> Show done</label>'
@@ -5598,7 +5634,9 @@ def render_roadmap_page(
     if message:
         content = f"<p>{html.escape(message)}</p>"
     elif roadmap is None or not roadmap.count:
-        content = "<p>Nothing to work on: this board has no open issues in the local cache.</p>"
+        state = "tasks" if include_done else "open tasks"
+        scope = " match the selected versions on this board" if selected_versions else " on this board in the local cache"
+        content = f"<p>No {state}{scope}.</p>"
     else:
         content = (
             f'<p style="opacity: .7">{roadmap.count} issue{"" if roadmap.count == 1 else "s"} in work order: '
@@ -7366,13 +7404,17 @@ def create_app(
         return _redirect_to_meta_section("labels", project, flash=flash, flash_kind=flash_kind)
 
     @app.get("/roadmap", response_class=HTMLResponse)
-    def roadmap_page(board: str | None = None, done: str | None = None) -> str:
+    def roadmap_page(
+        board: str | None = None, done: str | None = None,
+        fixVersion: list[str] | None = Query(None),  # noqa: N803 -- shared filter query name
+    ) -> str:
         # Only cached Jira boards carry a rank order (backlogKeys/boardKeys).
         jira_boards = [
             b for b in load_cached_boards(jira_dir) if b.get("kind") == "jira" and b.get("id") is not None and b.get("name")
         ]
         jira_boards.sort(key=lambda entry: (str(entry["name"]).lower(), str(entry["id"])))
         include_done = done == "1"
+        selected_versions = list(dict.fromkeys(name.strip() for name in fixVersion or [] if name.strip()))
         if not jira_boards:
             return render_roadmap_page(
                 [], None, None, include_done=include_done,
@@ -7387,14 +7429,23 @@ def create_app(
             items = all_items(jira_dir, config)
         except ViewError as exc:
             return render_roadmap_page(jira_boards, selected, None, include_done=include_done, message=str(exc))
+        board_items = board_rank_order(items, board_entry)
+        version_choices = {name for item in board_items for name in item_versions(item)}
+        if any(not item_versions(item) for item in board_items):
+            version_choices.add(VIRTUAL_NONE)
+        projects = {display_name(item.get("project")) for item in board_items if item.get("project")}
+        for project in projects:
+            version_choices.update(name for name in version_options(jira_dir, project=project, include_released=True)
+                                   if name != VIRTUAL_NONE)
         warning = None
         if board_entry.get("boardKeys") is None or board_entry.get("backlogKeys") is None:
             warning = "Some board rank data is unavailable; unranked tasks use issue-key order. Refresh the cached boards."
         if not board_entry.get("predicate"):
             warning = "This board filter cannot be evaluated locally; only explicitly cached board issues are shown."
         return render_roadmap_page(
-            jira_boards, selected, build_roadmap(items, board_entry, include_done=include_done),
+            jira_boards, selected, build_roadmap(items, board_entry, include_done=include_done, versions=selected_versions),
             include_done=include_done, warning=warning,
+            version_choices=sorted(version_choices, key=str.casefold), selected_versions=selected_versions,
         )
 
     @app.get("/assistant", response_class=HTMLResponse)
