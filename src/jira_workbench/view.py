@@ -2369,6 +2369,10 @@ def diffable_issue_text(
         lines.append("Comments")
         lines.append("--------")
         lines.append(comments)
+    links = as_list(shadow.get("links")) if shadow is not None else []
+    if links:
+        lines.extend(["", "Staged links", "------------"])
+        lines.extend(describe_link(link) for link in links if isinstance(link, dict))
     return "\n".join(lines)
 
 
@@ -2529,6 +2533,10 @@ def shadow_change_summary(shadow: dict[str, Any], jira_dir: Path, key: str) -> l
     resolution = display_name(status_change.get("resolution"))
     if resolution:
         parts.append(f"resolution: {resolution}")
+
+    links = [link for link in as_list(shadow.get("links")) if isinstance(link, dict)]
+    if links:
+        parts.append("links: " + "; ".join(describe_link(link) for link in links))
 
     state = display_name(shadow.get("state"))
     if state and state != "working":

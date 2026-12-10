@@ -1333,6 +1333,8 @@ def test_push_skips_link_jira_already_has(tmp_path: Path) -> None:
     add_link(jira_dir, "SAT-2", "Duplicate", "SAT-1")
     client = PushJiraClient("2026-07-20T00:00:02.000+0000")
 
+    client.refreshed_issues["SAT-2"] = issue
+
     result = push_shadows(jira_dir, ["SAT-2"], client, progress=None)
 
     assert result.pushed == 1
@@ -1474,3 +1476,43 @@ def test_deferred_update_failure_marks_failure_and_retry_does_not_recreate(tmp_p
     assert pushed_draft_keys(tmp_path)[key] == "SAT-1000"
     push_shadows(tmp_path, [], client, progress=None)
     assert len(client.created) == 1
+
+
+@pytest.mark.parametrize("cache_has_link,remote_has_link", [(True, False), (False, True)])
+def test_push_link_duplicate_detection_uses_current_jira_relationships(
+    tmp_path: Path, cache_has_link: bool, remote_has_link: bool,
+) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    path = shadow_path(jira_dir, "SAT-2").parent / "issue.json"
+    issue = read_json(path)
+    link = {"type": {"name": "Duplicate"}, "outwardIssue": {"key": "SAT-1"}}
+    issue["fields"]["issuelinks"] = [link] if cache_has_link else []
+    write_json(path, issue)
+    add_link(jira_dir, "SAT-2", "Duplicate", "SAT-1")
+    client = PushJiraClient("2026-07-21T00:00:00.000+0000")
+    remote = {"key": "SAT-2", "fields": {**issue["fields"], "issuelinks": [link] if remote_has_link else []}}
+    client.refreshed_issues["SAT-2"] = remote
+
+    result = push_shadows(jira_dir, ["SAT-2"], client, progress=None)
+
+    assert (result.pushed, result.failed) == (1, 0)
+    assert len(client.issue_update_calls) == (0 if remote_has_link else 1)
+    assert load_shadow(jira_dir, "SAT-2") is None
+
+
+def test_failed_live_link_read_keeps_shadow_and_does_not_transition(tmp_path: Path) -> None:
+    class FailLiveLinks(PushJiraClient):
+        def get_issue(self, issue_id_or_key: str, fields: Any = None, **kwargs: Any) -> Any:
+            if fields == "*all":
+                raise RuntimeError("Jira unavailable")
+            return super().get_issue(issue_id_or_key, fields, **kwargs)
+
+    jira_dir = synced_jira_dir(tmp_path)
+    add_link(jira_dir, "SAT-2", "Duplicate", "SAT-1")
+    set_field(jira_dir, "SAT-2", "status", "Close")
+    client = FailLiveLinks("2026-07-20T00:00:02.000+0000")
+    result = push_shadows(jira_dir, ["SAT-2"], client, progress=None)
+    assert result.failed == 1
+    assert "could not read current Jira links" in result.errors[0]
+    assert client.transition_calls == []
+    assert load_shadow(jira_dir, "SAT-2")["links"]

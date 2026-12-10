@@ -525,7 +525,7 @@ jira-wb shadow status-change SAT-2 --resolution Duplicate
 jira-wb shadow unlink SAT-2 SAT-1 --type Duplicate    # drop a staged link before pushing
 ```
 
-`--type` is the link type's name (Duplicate, Blocks, Relates…). By default the link reads with the type's outward phrase from the staged issue ("SAT-2 duplicates SAT-1"); `--inward` flips it. Links are pushed with Jira's issue-edit `issuelinks` add operation, before any status transition (a closed issue may no longer be editable), and a link Jira already has is skipped. `shadow unlink` only drops staged links; it never removes an existing Jira link.
+`--type` is the link type's name (Duplicate, Blocks, Relates…). By default the link reads with the type's outward phrase from the staged issue ("SAT-2 duplicates SAT-1"); `--inward` flips it. Links are pushed with Jira's issue-edit `issuelinks` add operation, before any status transition (a closed issue may no longer be editable), and a link currently present in Jira is skipped after reading its live relationships. Staged links are shown in the TUI push review and side-by-side diff. `shadow unlink` only drops staged links; it never removes an existing Jira link.
 
 Review and mark changes ready:
 

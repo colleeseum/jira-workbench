@@ -294,7 +294,7 @@ def add_link(jira_dir: Path, key: str, link_type: str, target: str, *, direction
     the issue-edit ``update.issuelinks.add`` operation, which uses the same
     convention, so there is no inward/outward swap to get wrong.
     """
-    if is_draft_key(key) or is_draft_key(target):
+    if is_draft_key(key, jira_dir) or is_draft_key(target, jira_dir):
         raise ShadowError("links on draft issues are not supported; push the draft first")
     if direction not in LINK_DIRECTIONS:
         raise ShadowError(f"link direction must be one of {', '.join(LINK_DIRECTIONS)}")
@@ -351,8 +351,16 @@ def existing_link(issue: Any, link: dict[str, Any]) -> bool:
 
 def push_links(jira_dir: Path, key: str, shadow: dict[str, Any], jira_client: JiraClient) -> None:
     """Add every staged link that Jira doesn't already have, via issue edit."""
-    issue = read_json(issue_path(jira_dir, key))
-    for link in shadow_links(shadow):
+    links = shadow_links(shadow)
+    if not links:
+        return
+    try:
+        issue = jira_client.get_issue(key, fields="*all")
+    except Exception as exc:
+        raise ShadowError(f"{key}: could not read current Jira links: {exc}") from exc
+    if not isinstance(issue, dict) or not isinstance(issue.get("fields"), dict):
+        raise ShadowError(f"{key}: could not read current Jira links")
+    for link in links:
         if existing_link(issue, link):
             continue
         side = f"{link.get('direction', 'outward')}Issue"

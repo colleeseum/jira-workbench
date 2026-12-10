@@ -3091,3 +3091,20 @@ def test_matching_indexed_development_field_needs_no_raw_issue_read(tmp_path: Pa
     reindex_items(tmp_path, dev_status_field='customfield_10999')
     monkeypatch.setattr(view, 'load_issue', lambda *args, **kwargs: pytest.fail('unnecessary raw issue read'))
     assert load_manifest_items(tmp_path, dev_status_field='customfield_10999')[0]['devStatus'] is not None
+
+
+@pytest.mark.parametrize("direction,arrow", [("outward", "->"), ("inward", "<-")])
+def test_tui_push_review_summary_and_diff_include_staged_links(tmp_path: Path, direction: str, arrow: str) -> None:
+    from jira_workbench.shadow import add_link, load_shadow
+
+    jira_dir = synced_jira_dir(tmp_path)
+    add_link(jira_dir, "SAT-1", "Blocks", "SAT-2", direction=direction)
+    shadow = load_shadow(jira_dir, "SAT-1")
+    summary = "\n".join(shadow_change_summary(shadow, jira_dir, "SAT-1"))
+    before, after = full_diff_texts(jira_dir, "SAT-1")
+
+    expected = f"Blocks {arrow} SAT-2"
+    assert expected in summary
+    assert expected not in before
+    assert expected in after
+    assert before != after
