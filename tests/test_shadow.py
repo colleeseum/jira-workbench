@@ -1237,3 +1237,48 @@ def test_existing_issue_shadow_with_a_draft_parent_follows_the_draft_to_its_real
     assert (result.pushed, result.blocked, result.failed) == (2, 0, 0)
     assert client.update_calls[-1][1]["parent"] == {"key": "SAT-1000"}
 
+@pytest.mark.parametrize("parent", ["DRAFT-999", "discarded"])
+def test_draft_parent_edit_requires_existing_draft(tmp_path: Path, parent: str) -> None:
+    key = draft(tmp_path, type="Story", summary="Child")
+    if parent == "discarded":
+        parent = draft(tmp_path, type="Epic", summary="Gone")
+        discard_draft(tmp_path, parent)
+    before = load_draft(tmp_path, key)
+    with pytest.raises(ShadowError, match="not an existing draft"):
+        set_field(tmp_path, key, "parent", parent)
+    assert load_draft(tmp_path, key) == before
+
+
+@pytest.mark.parametrize("operation", ["set", "unset"])
+def test_draft_field_edits_recheck_read_only_project(tmp_path: Path, operation: str) -> None:
+    key = draft(tmp_path, type="Story", summary="Child", priority="High")
+    before = load_draft(tmp_path, key)
+    write_project_registry(tmp_path, (ProjectSettings(key="SAT", read_only=True),))
+    with pytest.raises(ShadowError, match="project SAT is read-only"):
+        if operation == "set":
+            set_field(tmp_path, key, "priority", "Low")
+        else:
+            unset_field(tmp_path, key, "priority")
+    assert load_draft(tmp_path, key) == before
+
+
+def test_synced_draft_project_issue_uses_shadow_and_allocator_skips_it(tmp_path: Path) -> None:
+    from jira_workbench.view import detailed_shadow_report_lines
+
+    write_json(tmp_path / "components/_unassigned/DRAFT-1/issue.json", {
+        "key": "DRAFT-1", "fields": {"summary": "Real issue", "project": {"key": "DRAFT"}},
+    })
+    key = draft(tmp_path, type="Story", summary="Local draft")
+    assert key == "DRAFT-2"
+    set_field(tmp_path, "DRAFT-1", "summary", "Real edit")
+    set_field(tmp_path, "DRAFT-1", "priority", "High")
+    unset_field(tmp_path, "DRAFT-1", "priority")
+    commit_shadow(tmp_path, "DRAFT-1")
+    assert load_shadow(tmp_path, "DRAFT-1")["fields"] == {"summary": "Real edit"}
+    assert "Real edit" in render_diff(tmp_path, "DRAFT-1")
+    assert "Real edit" in "\n".join(detailed_shadow_report_lines(tmp_path, ["DRAFT-1"]))
+    assert load_draft(tmp_path, key)["fields"]["summary"] == "Local draft"
+    # Even a pre-existing collision must not redirect a synced issue's edits.
+    write_json(tmp_path / "drafts/DRAFT-1.json", {"key": "DRAFT-1", "fields": {"summary": "Unrelated"}})
+    set_field(tmp_path, "DRAFT-1", "summary", "Still real")
+    assert load_draft(tmp_path, "DRAFT-1")["fields"]["summary"] == "Unrelated"
