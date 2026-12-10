@@ -7226,3 +7226,46 @@ def test_assigned_filter_stays_selected_when_no_issues_have_an_assignee(tmp_path
     assert 'value="(assigned)" checked' in checklist
     assigned_row = checklist[checklist.index('value="(assigned)"'):]
     assert '<span class="count">0</span>' in assigned_row[:assigned_row.index('</label>')]
+
+
+def test_web_shadow_edit_waits_for_concurrent_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from jira_workbench import sync
+    from jira_workbench.shadow import set_field
+    from jira_workbench.sync import sync_lock
+
+    client = _synced_client(tmp_path)
+    set_field(tmp_path, 'SAT-1', 'summary', 'Earlier edit')
+    snapshot_read, finish_refresh, editing, edited = (threading.Event() for _ in range(4))
+    original_read = sync.read_json
+    def read(path: Path) -> Any:
+        value = original_read(path)
+        if path.name == 'shadow.json' and threading.current_thread().name.startswith('refresh-test'):
+            snapshot_read.set()
+            assert finish_refresh.wait(5)
+        return value
+    monkeypatch.setattr(sync, 'read_json', read)
+    def refresh() -> None:
+        with sync_lock(tmp_path):
+            existing = sync.find_existing_issue(tmp_path / 'components', 'SAT-1')
+            issue = FakeJiraClient().get_issue('SAT-1')
+            sync.write_synced_issue(tmp_path / 'components', FakeJiraClient(), 'SAT-1', issue,
+                                    'customfield_10071', existing)
+    def edit() -> Any:
+        editing.set()
+        response = client.post('/items/SAT-1/fields', data={'field': 'summary', 'value': 'Latest edit'},
+                               follow_redirects=False)
+        edited.set()
+        return response
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='refresh-test') as refresher:
+        refreshing = refresher.submit(refresh)
+        assert snapshot_read.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as editor:
+            request = editor.submit(edit)
+            assert editing.wait(5)
+            waited = not edited.wait(.2)
+            finish_refresh.set()
+            refreshing.result(5)
+            assert request.result(5).status_code == 303
+    assert waited
+    assert load_shadow(tmp_path, 'SAT-1')['fields']['summary'] == 'Latest edit'

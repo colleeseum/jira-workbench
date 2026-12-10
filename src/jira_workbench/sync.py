@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
+import errno
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -869,37 +871,40 @@ def quick_sync(
     components_dir = jira_dir / "components"
     components_dir.mkdir(parents=True, exist_ok=True)
     changed: list[str] = []
-    for work_item in normalize_work_items(payload):
-        key = work_item.get("key")
-        if not isinstance(key, str) or not ISSUE_KEY_PATTERN.fullmatch(key):
-            continue
-        entry = by_project.get(key.rsplit("-", 1)[0])
-        if entry is None:
-            continue
-        existing = find_existing_issue(components_dir, key)
-        index_updated = updated_at(work_item)
-        # The query window overlaps the previous one on purpose (Jira's
-        # relative dates are minute-granular) -- skip what's already current.
-        if existing is not None and index_updated is not None:
-            existing_issue = read_json(existing)
-            if isinstance(existing_issue, dict) and updated_at(existing_issue) == index_updated:
+    try:
+        for work_item in normalize_work_items(payload):
+            key = work_item.get("key")
+            if not isinstance(key, str) or not ISSUE_KEY_PATTERN.fullmatch(key):
                 continue
-        issue = normalize_issue(client.get_issue(key, fields="*all", expand="changelog"), key)
-        write_synced_issue(components_dir, client, key, issue, entry.component_field, existing)
-        changed.append(key)
-        if progress:
-            progress(f"quick sync: updated {key}")
+            entry = by_project.get(key.rsplit("-", 1)[0])
+            if entry is None:
+                continue
+            existing = find_existing_issue(components_dir, key)
+            index_updated = updated_at(work_item)
+            # The query window overlaps the previous one on purpose (Jira's
+            # relative dates are minute-granular) -- skip what's already current.
+            if existing is not None and index_updated is not None:
+                existing_issue = read_json(existing)
+                if isinstance(existing_issue, dict) and updated_at(existing_issue) == index_updated:
+                    continue
+            issue = normalize_issue(client.get_issue(key, fields="*all", expand="changelog"), key)
+            write_synced_issue(components_dir, client, key, issue, entry.component_field, existing)
+            changed.append(key)
+            if progress:
+                progress(f"quick sync: updated {key}")
 
+    finally:
+        # Publish every completed write even if a later fetch fails.
+        from . import db as _db
+
+        changed_projects = sorted({key.rsplit("-", 1)[0] for key in changed})
+        for project in changed_projects:
+            keys = [key for key in changed if key.rsplit("-", 1)[0] == project]
+            update_manifest_items(jira_dir, keys)
+            _db.reindex_items(jira_dir, {name: entry.component_field for name, entry in by_project.items()}, keys=keys)
     if not changed:
         return QuickSyncResult()
 
-    from . import db as _db
-
-    changed_projects = sorted({key.rsplit("-", 1)[0] for key in changed})
-    for project in changed_projects:
-        keys = [key for key in changed if key.rsplit("-", 1)[0] == project]
-        update_manifest_items(jira_dir, keys)
-        _db.reindex_items(jira_dir, by_project[project].component_field, keys=keys)
     board_projects = []
     for project in changed_projects:
         if _refresh_boards(jira_dir, project, by_project[project].component_field, client, progress) is not None:
@@ -946,16 +951,43 @@ def sync_lock(jira_dir: Path, *, blocking: bool = True) -> Iterator[None]:
     write the same directory at once. Non-blocking mode raises
     SyncLockBusy instead of waiting (the background syncer just skips a
     tick)."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+        import msvcrt
 
     jira_dir.mkdir(parents=True, exist_ok=True)
     with open(jira_dir / ".sync.lock", "a+") as handle:
-        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        try:
-            fcntl.flock(handle, flags)
-        except BlockingIOError as exc:
-            raise SyncLockBusy(str(jira_dir)) from exc
+        if fcntl is not None:
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(handle, flags)
+            except BlockingIOError as exc:
+                raise SyncLockBusy(str(jira_dir)) from exc
+        else:
+            # Windows locks a byte range. Keep one byte present and retry
+            # only contention errors when the caller requests blocking.
+            handle.seek(0, 2)
+            if handle.tell() == 0:
+                handle.write("0")
+                handle.flush()
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if not blocking:
+                        raise SyncLockBusy(str(jira_dir)) from exc
+                    time.sleep(.05)
         try:
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            else:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)

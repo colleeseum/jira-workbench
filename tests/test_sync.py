@@ -1160,3 +1160,57 @@ def test_sync_refreshes_native_components_before_issues_and_reports_roster_fallb
     assert events == ['assignees', 'components', 'issues', 'boards']
     assert (result.assignee_count, result.component_count, result.board_count) == (0, 1, 0)
     assert any('classic role-based API' in message for message in messages)
+
+
+def test_quick_sync_indexes_completed_writes_before_later_fetch_failure(tmp_path: Path) -> None:
+    from jira_workbench.db import list_items
+    from jira_workbench.sync import QuickSyncProject, quick_sync
+    import pytest
+    _initial_sync(tmp_path)
+    class Client(FakeQuickClient):
+        def get_issue(self, key: str, **kwargs: Any) -> Any:
+            if key == 'SAT-2':
+                raise RuntimeError('second fetch failed')
+            return super().get_issue(key, **kwargs)
+    client = Client({'SAT-1': '2026-08-01T00:00:00Z', 'SAT-2': '2026-08-01T00:00:00Z'})
+    with pytest.raises(RuntimeError, match='second fetch failed'):
+        quick_sync(tmp_path, [QuickSyncProject('SAT', 'customfield_10071')], client, since_minutes=7)
+    rows = {row['key']: row for row in list_items(tmp_path)}
+    assert rows['SAT-1']['summary'] == 'Changed SAT-1'
+    assert rows['SAT-2']['summary'] != 'Changed SAT-2'
+
+
+def test_sync_lock_supports_windows_without_fcntl(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys
+    from types import SimpleNamespace
+    from jira_workbench.sync import sync_lock
+    calls: list[tuple[int, int]] = []
+    fake = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2,
+                           locking=lambda fd, operation, length: calls.append((operation, length)))
+    monkeypatch.setitem(sys.modules, 'fcntl', None)
+    monkeypatch.setitem(sys.modules, 'msvcrt', fake)
+    with sync_lock(tmp_path):
+        assert calls == [(1, 1)]
+    assert calls == [(1, 1), (2, 1)]
+
+
+def test_windows_sync_lock_reports_contention_and_releases_on_error(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys
+    import errno
+    from types import SimpleNamespace
+    import pytest
+    from jira_workbench.sync import sync_lock, SyncLockBusy
+    calls: list[int] = []
+    def locking(fd: int, operation: int, length: int) -> None:
+        calls.append(operation)
+        if len(calls) == 1:
+            raise OSError(errno.EACCES, 'locked')
+    monkeypatch.setitem(sys.modules, 'fcntl', None)
+    monkeypatch.setitem(sys.modules, 'msvcrt', SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking))
+    with pytest.raises(SyncLockBusy):
+        with sync_lock(tmp_path, blocking=False):
+            pytest.fail('contended lock entered')
+    with pytest.raises(RuntimeError, match='body error'):
+        with sync_lock(tmp_path):
+            raise RuntimeError('body error')
+    assert calls == [1, 1, 2]

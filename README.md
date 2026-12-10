@@ -304,6 +304,14 @@ It refreshes in two tiers, keeping load on Jira minimal:
   picks up deleted issues, metadata (versions, assignees, components), and
   board changes that don't touch an issue's `updated` time.
 
+Web edits wait for an active sync before reading or changing cached issues, so a
+refresh cannot overwrite an edit submitted at the same time. The shared sync lock
+supports POSIX and Windows. Invalid refresh intervals are rejected.
+
+Watch scheduling state is saved atomically. Missing or malformed state, or a change
+to the Jira account, project list, component fields, or history scope, triggers a full
+refresh. Rate-limit retries wait at least Jira's `Retry-After` delay.
+
 The background refresh pauses after 15 minutes without UI activity and
 resumes on the next page load (the status indicator's own polling doesn't
 count). It backs off on errors (honoring Jira's `Retry-After` on rate

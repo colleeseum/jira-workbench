@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import asyncio
 import html
 import json
 import os
@@ -5231,6 +5232,29 @@ def create_app(
     background_sync: Any | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Jira Workbench API")
+
+    @app.middleware("http")
+    async def _serialize_cache_mutations(request: Request, call_next: Any) -> Any:
+        # A refresh can move/rebuild an issue directory. Serialize POSTs
+        # before their first read so a submitted edit uses the refreshed
+        # location and cannot be overwritten by the refresh's shadow copy.
+        if request.method != "POST":
+            return await call_next(request)
+        from .sync import SyncLockBusy, sync_lock
+
+        while True:
+            guard = sync_lock(jira_dir, blocking=False)
+            try:
+                guard.__enter__()
+                break
+            except SyncLockBusy:
+                # Do not occupy a worker while waiting: many queued edits
+                # must not exhaust the pool needed by the lock holder.
+                await asyncio.sleep(.05)
+        try:
+            return await call_next(request)
+        finally:
+            guard.__exit__(None, None, None)
 
     # serve --watch (watch.BackgroundSync): any real request counts as UI
     # activity and wakes an idle-paused syncer; the status chip's own poll
