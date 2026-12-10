@@ -10,7 +10,9 @@ from jira_workbench.config import FreshdeskSettings
 from jira_workbench.freshdesk import (
     DEFAULT_RETRY_AFTER_SECONDS,
     EPOCH_START,
+    MAX_LISTED_TICKETS,
     MAX_RATE_LIMIT_RETRIES,
+    TICKET_LIST_MAX_PAGES,
     FreshdeskClient,
     FreshdeskError,
     FreshdeskSyncResult,
@@ -20,7 +22,7 @@ from jira_workbench.freshdesk import (
     sync_freshdesk_source,
     ticket_key,
 )
-from jira_workbench.sync import read_json
+from jira_workbench.sync import read_json, write_json
 
 
 class _FakeResponse:
@@ -58,8 +60,10 @@ class FakeFreshdeskClient:
         *,
         index_keys: list[int] | None = None,
         failing_ticket_ids: set[int] = frozenset(),
+        removed_ids: set[int] = frozenset(),
     ) -> None:
         self.tickets = tickets
+        self.removed_ids = set(removed_ids)
         self.index_keys = list(tickets.keys()) if index_keys is None else index_keys
         # Renamed to match reality: with the description/requester embedded
         # directly in list_tickets (see FreshdeskClient.list_tickets), the
@@ -74,6 +78,10 @@ class FakeFreshdeskClient:
         # simulate here.
         self.calls.append(("list_tickets", updated_since))
         return [self.tickets[ticket_id] for ticket_id in self.index_keys]
+
+    def list_removed_ticket_ids(self) -> set[int]:
+        self.calls.append(("list_removed_ticket_ids",))
+        return set(self.removed_ids)
 
     def list_conversations(self, ticket_id: int) -> list[dict[str, Any]]:
         self.calls.append(("list_conversations", ticket_id))
@@ -288,6 +296,25 @@ def test_sync_freshdesk_source_keeps_a_tickets_data_when_only_its_conversations_
     assert read_json(tmp_path / "freshdesk/tickets/2/conversations.json") == []
 
 
+def test_sync_freshdesk_source_keeps_cached_conversations_when_a_refresh_fails(tmp_path: Path) -> None:
+    # Regression (#52 review): a transient conversation error on a ticket
+    # synced before overwrote its cached conversations.json with [].
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient({2: _ticket(2)}), progress=None)
+    conversations_path = tmp_path / "freshdesk/tickets/2/conversations.json"
+    assert read_json(conversations_path) == [{"body_text": "reply on 2"}]
+
+    updated = _ticket(2, subject="Renamed")
+    result = sync_freshdesk_source(
+        settings, tmp_path, FakeFreshdeskClient({2: updated}, failing_ticket_ids={2}), progress=None
+    )
+
+    assert result.failed_keys == ("FD-2",)
+    assert read_json(conversations_path) == [{"body_text": "reply on 2"}]
+    assert read_json(tmp_path / "freshdesk/tickets/2/ticket.json")["subject"] == "Renamed"
+    assert read_json(freshdesk_dir(tmp_path) / "last_sync.json")["conversationRetryIds"] == [2]
+
+
 def test_sync_freshdesk_source_still_writes_last_sync_after_a_partial_failure(tmp_path: Path) -> None:
     # A ticket Freshdesk can't serve must not prevent updated_since from
     # advancing -- otherwise every future run keeps redoing a full,
@@ -322,6 +349,165 @@ def test_sync_freshdesk_source_reindex_removes_tickets_no_longer_returned(tmp_pa
     db.reindex_freshdesk_items(tmp_path, source_slug="freshdesk")
 
     assert {item["key"] for item in db.list_items(tmp_path, source_slug="freshdesk")} == {"FD-1"}
+
+
+def test_sync_freshdesk_source_removes_tickets_freshdesk_reports_deleted_or_spam(tmp_path: Path) -> None:
+    # Regression (#52 review): deleted/spam tickets are excluded from the
+    # default listing, so their local copies were never removed and stayed indexed.
+    from jira_workbench import db
+
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    tickets = {1: _ticket(1), 5: _ticket(5)}
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets), progress=None)
+    assert (tmp_path / "freshdesk/tickets/5/ticket.json").exists()
+
+    # Incremental run: ticket 5 is no longer listed, and Freshdesk reports it deleted.
+    client = FakeFreshdeskClient(tickets, index_keys=[1], removed_ids={5})
+    sync_freshdesk_source(settings, tmp_path, client, progress=None)
+
+    assert not (tmp_path / "freshdesk/tickets/5").exists()
+    assert (tmp_path / "freshdesk/tickets/1/ticket.json").exists()
+    assert {item["key"] for item in db.list_items(tmp_path, source_slug="freshdesk")} == {"FD-1"}
+
+
+def test_sync_freshdesk_source_incremental_run_keeps_unlisted_tickets(tmp_path: Path) -> None:
+    # An incremental listing only returns changed tickets, so absence there is not removal.
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    tickets = {1: _ticket(1), 5: _ticket(5)}
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets), progress=None)
+
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets, index_keys=[1]), progress=None)
+
+    assert (tmp_path / "freshdesk/tickets/5/ticket.json").exists()
+
+
+def test_sync_freshdesk_source_forced_full_listing_removes_unlisted_tickets(tmp_path: Path) -> None:
+    from jira_workbench import db
+
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    tickets = {1: _ticket(1), 5: _ticket(5)}
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets), progress=None)
+
+    # Older tombstones may be missing from the deleted/spam filters; a forced
+    # full listing is the complete active set, so ticket 5 is gone.
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets, index_keys=[1]), force=True, progress=None)
+
+    assert not (tmp_path / "freshdesk/tickets/5").exists()
+    assert (tmp_path / "freshdesk/tickets/1/ticket.json").exists()
+    assert {item["key"] for item in db.list_items(tmp_path, source_slug="freshdesk")} == {"FD-1"}
+
+
+def test_sync_freshdesk_source_account_change_forces_a_full_reconciliation(tmp_path: Path) -> None:
+    # Regression (#53 review): a new domain reused the old account's cursor
+    # and kept its cached tickets alongside the new account's.
+    from jira_workbench import db
+
+    old = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="old-key")
+    sync_freshdesk_source(old, tmp_path, FakeFreshdeskClient({1: _ticket(1), 5: _ticket(5)}), progress=None)
+
+    new = FreshdeskSettings(slug="freshdesk", domain="other", api_key="new-key")
+    # The new account also has a ticket 1; its conversations fail to load, and
+    # the old account's cached conversations for ticket 1 must not survive.
+    client = FakeFreshdeskClient({1: _ticket(1), 7: _ticket(7)}, failing_ticket_ids={1})
+    sync_freshdesk_source(new, tmp_path, client, progress=None)
+
+    assert [call[1] for call in client.calls if call[0] == "list_tickets"] == [None]
+    assert not (tmp_path / "freshdesk/tickets/5").exists()
+    assert read_json(tmp_path / "freshdesk/tickets/1/conversations.json") == []
+    assert read_json(freshdesk_dir(tmp_path) / "last_sync.json")["conversationRetryIds"] == [1]
+    assert {item["key"] for item in db.list_items(tmp_path, source_slug="freshdesk")} == {"FD-1", "FD-7"}
+    assert read_json(freshdesk_dir(tmp_path) / "last_sync.json")["source"] == {"slug": "freshdesk", "domain": "other"}
+
+
+def test_sync_freshdesk_source_slug_change_drops_the_old_slugs_index_rows(tmp_path: Path) -> None:
+    from jira_workbench import db
+
+    sync_freshdesk_source(
+        FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key"),
+        tmp_path,
+        FakeFreshdeskClient({1: _ticket(1)}),
+        progress=None,
+    )
+    client = FakeFreshdeskClient({1: _ticket(1)})
+    sync_freshdesk_source(
+        FreshdeskSettings(slug="support", domain="acme", api_key="key"), tmp_path, client, progress=None
+    )
+
+    assert [call[1] for call in client.calls if call[0] == "list_tickets"] == [None]
+    assert {item["key"] for item in db.list_items(tmp_path, source_slug="support")} == {"FD-1"}
+    with pytest.raises(LookupError):
+        db.list_items(tmp_path, source_slug="freshdesk")
+
+
+def test_sync_freshdesk_source_api_key_change_keeps_the_cursor_and_is_never_stored(tmp_path: Path) -> None:
+    sync_freshdesk_source(
+        FreshdeskSettings(slug="freshdesk", domain="acme", api_key="secret-one"),
+        tmp_path,
+        FakeFreshdeskClient({1: _ticket(1)}),
+        progress=None,
+    )
+    client = FakeFreshdeskClient({1: _ticket(1)})
+    sync_freshdesk_source(
+        FreshdeskSettings(slug="freshdesk", domain="acme", api_key="secret-two"), tmp_path, client, progress=None
+    )
+
+    assert [call[1] for call in client.calls if call[0] == "list_tickets"][0] is not None
+    raw = (freshdesk_dir(tmp_path) / "last_sync.json").read_text()
+    assert "secret-one" not in raw and "secret-two" not in raw
+
+
+def test_sync_freshdesk_source_legacy_last_sync_without_identity_stays_incremental(tmp_path: Path) -> None:
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient({1: _ticket(1), 5: _ticket(5)}), progress=None)
+    last_sync_path = freshdesk_dir(tmp_path) / "last_sync.json"
+    legacy = read_json(last_sync_path)
+    del legacy["source"]
+    write_json(last_sync_path, legacy)
+
+    client = FakeFreshdeskClient({1: _ticket(1), 5: _ticket(5)}, index_keys=[1])
+    sync_freshdesk_source(settings, tmp_path, client, progress=None)
+
+    assert [call[1] for call in client.calls if call[0] == "list_tickets"] == [legacy["syncedAt"]]
+    assert (tmp_path / "freshdesk/tickets/5/ticket.json").exists()
+    assert read_json(last_sync_path)["source"] == {"slug": "freshdesk", "domain": "acme"}
+
+
+def test_sync_freshdesk_source_forced_listing_at_the_cap_keeps_unlisted_tickets_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression (#52 review): a listing stopped at Freshdesk's page cap is
+    # possibly truncated -- it cannot prove an unlisted ticket is gone, and the
+    # next run must resume after the last listed update, not skip past it.
+    from jira_workbench import freshdesk
+
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    tickets = {i: _ticket(i, updated_at=f"2026-01-0{i}T00:00:00Z") for i in (1, 2, 5)}
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets), progress=None)
+
+    monkeypatch.setattr(freshdesk, "MAX_LISTED_TICKETS", 2)
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets, index_keys=[1, 2]), force=True, progress=None)
+
+    assert (tmp_path / "freshdesk/tickets/5/ticket.json").exists()
+    assert read_json(freshdesk_dir(tmp_path) / "last_sync.json")["syncedAt"] == "2026-01-02T00:00:00Z"
+
+
+def test_sync_freshdesk_source_keeps_tickets_when_listing_removed_ones_fails(tmp_path: Path) -> None:
+    settings = FreshdeskSettings(slug="freshdesk", domain="acme", api_key="key")
+    tickets = {1: _ticket(1), 5: _ticket(5)}
+    sync_freshdesk_source(settings, tmp_path, FakeFreshdeskClient(tickets), progress=None)
+
+    class FailingRemovedListing(FakeFreshdeskClient):
+        def list_removed_ticket_ids(self) -> set[int]:
+            raise FreshdeskError("simulated failure")
+
+    messages: list[str] = []
+    result = sync_freshdesk_source(
+        settings, tmp_path, FailingRemovedListing(tickets, index_keys=[1]), progress=messages.append
+    )
+
+    assert result.ticket_count == 2
+    assert (tmp_path / "freshdesk/tickets/5/ticket.json").exists()
+    assert any("could not list deleted/spam tickets" in message for message in messages)
 
 
 def _client(
@@ -363,6 +549,24 @@ def test_freshdesk_client_list_tickets_paginates_until_a_short_page(tmp_path: Pa
     assert pages == [1, 2]
 
 
+def test_freshdesk_client_ticket_listings_stop_at_freshdesks_page_cap() -> None:
+    # Regression (#52 review): a full page 300 led to a request for page 301,
+    # past the documented 300-page cap of the ticket list endpoint.
+    full_page = [{"id": i} for i in range(100)]
+    client, session = _client([_FakeResponse(200, full_page) for _ in range(TICKET_LIST_MAX_PAGES + 1)])
+
+    tickets = client.list_tickets()
+
+    assert len(tickets) == MAX_LISTED_TICKETS
+    assert [call[1]["page"] for call in session.calls] == list(range(1, TICKET_LIST_MAX_PAGES + 1))
+
+    client, session = _client([_FakeResponse(200, full_page) for _ in range(2 * TICKET_LIST_MAX_PAGES + 2)])
+    client.list_removed_ticket_ids()
+
+    assert max(call[1]["page"] for call in session.calls) == TICKET_LIST_MAX_PAGES
+    assert len(session.calls) == 2 * TICKET_LIST_MAX_PAGES
+
+
 def test_freshdesk_client_list_tickets_stops_on_an_empty_page() -> None:
     client, session = _client([_FakeResponse(200, [])])
 
@@ -379,6 +583,18 @@ def test_freshdesk_client_list_tickets_passes_updated_since() -> None:
 
     _, params, _ = session.calls[0]
     assert params["updated_since"] == "2026-01-01T00:00:00Z"
+
+
+def test_freshdesk_client_list_removed_ticket_ids_queries_deleted_and_spam_filters() -> None:
+    client, session = _client(
+        [_FakeResponse(200, [{"id": 5}, {"id": 6}]), _FakeResponse(200, [{"id": 7}, {"subject": "no id"}])]
+    )
+
+    assert client.list_removed_ticket_ids() == {5, 6, 7}
+    assert [(url, params["filter"]) for url, params, _ in session.calls] == [
+        ("https://acme.freshdesk.com/api/v2/tickets", "deleted"),
+        ("https://acme.freshdesk.com/api/v2/tickets", "spam"),
+    ]
 
 
 def test_freshdesk_client_list_tickets_embeds_description_and_requester() -> None:

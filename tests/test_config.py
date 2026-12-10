@@ -260,6 +260,21 @@ def test_effective_component_field_falls_back_to_flat_value_in_legacy_single_pro
     assert config.effective_component_field("SAT") == "customfield_10071"
 
 
+def test_component_fields_by_project_maps_every_configured_project_to_its_own_field() -> None:
+    config = WorkbenchConfig(
+        component_field="customfield_10071",
+        projects=(
+            ProjectSettings(key="SAT", component_field="customfield_10071"),
+            ProjectSettings(key="PLAT"),
+        ),
+    )
+
+    assert config.component_fields_by_project() == {"SAT": "customfield_10071", "PLAT": None}
+    assert WorkbenchConfig(project="SAT", component_field="customfield_10050").component_fields_by_project() == {
+        "SAT": "customfield_10050"
+    }
+
+
 def test_resolved_projects_falls_back_to_flat_project_key() -> None:
     config = WorkbenchConfig(project="SAT")
 
@@ -712,6 +727,19 @@ def test_load_config_rejects_duplicate_source_slugs(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_load_config_rejects_more_than_one_freshdesk_source(tmp_path: Path) -> None:
+    # Every Freshdesk source shares jira_dir/freshdesk/ (cursor, tickets, metadata) and the FD-<id>
+    # key space, so two accounts with distinct slugs would still overwrite and collide (issue #60).
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[[sources]]\nkind = "freshdesk"\nslug = "support"\ndomain = "acme"\napi_key = "secret"\n'
+        '[[sources]]\nkind = "freshdesk"\nslug = "helpdesk"\ndomain = "other"\napi_key = "secret2"\n'
+    )
+
+    with pytest.raises(ConfigError, match="only one \\[\\[sources\\]\\] Freshdesk entry"):
         load_config(path)
 
 

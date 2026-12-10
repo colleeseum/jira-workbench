@@ -135,8 +135,17 @@ api_key = "..."
 ```
 
 Freshdesk sync is read-only and stores tickets under `jira_dir/freshdesk/`.
+Each sync removes local copies of tickets Freshdesk lists as deleted or spam;
+a full sync (the first one, or `--force`) also removes local tickets missing
+from the complete active-ticket listing. Changing the source's `domain` or
+`slug` makes the next sync a full one that replaces the previous account's
+cached tickets; changing only the `api_key` does not (the key is never written
+to the cache).
 Tickets appear as `FD-<id>`, so a configuration with a Freshdesk source cannot
 also sync a Jira project keyed `FD`. The source slug `jira` is reserved.
+Only one Freshdesk source is supported for now: a second `[[sources]]` entry
+is rejected as a configuration error, because every Freshdesk source would
+share the `freshdesk/` cache and the `FD-<id>` key space.
 
 ### Multiple projects
 
@@ -157,9 +166,16 @@ read_only = true
 - Exactly one entry may set `default = true` -- this is the project the TUI
   opens against and the one `jira-wb issue create` targets when `--project`
   isn't passed.
-- `read_only = true` blocks field/status edits, pushes, and new-issue creation
-  for that project everywhere (CLI and TUI) -- **adding a comment still always
-  works**, even on a read-only project, since comments are never blocked.
+- `read_only = true` blocks field/status edits and new-issue creation for that
+  project everywhere (CLI, TUI, and web UI). It is also enforced at push time:
+  field/status changes staged before the project became read-only are refused
+  by `shadow push` (and the TUI/web push actions) and stay staged. **Comments
+  still always work**, even on a read-only project: comment additions, edits,
+  and deletions are pushed, and a shadow mixing both pushes its comment
+  changes and keeps only the refused field/status changes staged.
+- Setting `read_only = true` takes effect on the next command, without a
+  sync. Removing it (making a project writable again) takes effect after the
+  next `jira-wb sync`.
 - All projects share the same `jira_url`/`jira_email`/`jira_api_token` --
   multi-project support assumes one Jira Cloud site with shared credentials,
   not several separate instances.
@@ -197,6 +213,16 @@ This only changes what a *future* sync fetches -- an issue that's already
 been synced and later ages out of the window is left alone on disk, not
 deleted. If a project's local storage grows too large over time, pruning
 old synced issues is a separate concern this doesn't address yet.
+
+An issue Jira no longer returns at all -- not even through a direct
+`key in (...)` lookup that ignores the history cutoff -- is either deleted or
+no longer visible to your account (issue security or project permissions);
+Jira hides both the same way. Sync therefore never deletes its local copy:
+it moves the issue's folder to `jira_dir/trash/<KEY>-<UTC timestamp>/` and
+drops it from the index. Move a folder back under `components/` and sync
+again to restore it, or delete `trash/` entries once you no longer need them.
+Issues with unpushed local edits (`shadow.json`) are kept in place and
+reported instead.
 
 One consequence of excluding old Done issues: a parent (Epic, Story, or
 anything else `fields.parent` can point at) might be old and Done enough to
@@ -244,6 +270,10 @@ Or pass the server values explicitly:
 ```bash
 jira-wb serve --jira-dir jira --host 127.0.0.1 --port 8765
 ```
+
+The web assignee editors use refreshed project members, excluding `exclude_assignees`.
+Former members remain visible on existing assignments and in filters, but are not offered
+for new assignments. Without a refreshed roster, editors fall back to locally observed users.
 
 Then open:
 
@@ -297,7 +327,7 @@ A Jira board is not a field on an issue — it's a saved filter (JQL), plus a se
 
 Only a narrow, deliberately-scoped subset of JQL is supported: `field = value` / `field != value` / `field IN (...)` / `field NOT IN (...)` clauses (a configured component field, `labels`, or `project`), combined with `AND`/`OR` and parentheses, with a trailing `ORDER BY` ignored. A board whose filter uses anything else (functions like `currentUser()`, date comparisons, other fields) is marked **unsupported** in `jira-wb meta boards` output rather than silently evaluated incorrectly.
 
-A board only ever shows issues from its own project in Jira, even when its saved filter's JQL never says so explicitly (many board filters are just e.g. `component = helm-chart`, relying on the board's own project association) — so a filter that doesn't already reference `project` itself is implicitly scoped to whichever project the board was fetched from. A board whose filter genuinely spans several projects (an explicit `project = A OR project = B`, or `project IN (A, B)`) is left alone.
+A board's saved filter is evaluated exactly as written: the project the board was fetched from adds no implicit constraint, because a company-managed board's filter can span several projects (a filter such as `labels = vip` matches every synced project's issues with that label). Jira boards only ever match Jira issues, never Freshdesk tickets; local boards can match either.
 
 **For Scrum boards, "active" means "in some sprint" (open, future, or closed), not specifically the currently-active sprint** — Jira's backlog endpoint only distinguishes "not yet pulled into any sprint" (backlog) from everything else, and Jira Workbench keeps that same binary split rather than introducing a third "which sprint" state.
 
@@ -407,6 +437,9 @@ jira/
 There's no OAuth app registration, no client secret, and no browser flow involved — it's the same static-credential model as classic tokens, just scoped and time-boxed.
 
 ## Local shadow workflow
+
+Assignee and reporter names resolve within the target project, using its refreshed
+member cache before synced issues. Explicit account IDs remain supported.
 
 Shadow changes are local-only until pushed. They are stored beside each synced issue in `shadow.json`; `issue.json` remains the last synced Jira snapshot. After a successful push, Jira Workbench removes `shadow.json`.
 

@@ -21,12 +21,13 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from .sync import issue_path_sort_key, read_json, updated_at, utc_now
+from .sync import ComponentFields, issue_path_sort_key, read_json, updated_at, utc_now
 from .view import (
     as_dict,
     attach_board_fields,
     compute_issue_fields,
     display_name,
+    effective_indexed_items,
     load_cached_boards,
     observed_status_category_map,
     version_id_to_name_map,
@@ -35,6 +36,7 @@ from .view import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_SOURCE_SLUG = "jira"
+JIRA_SOURCE_KIND = "jira"
 
 
 def db_path(jira_dir: Path) -> Path:
@@ -210,7 +212,7 @@ def _bootstrap_rows(conn: sqlite3.Connection) -> None:
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO NOTHING
         """,
-        (DEFAULT_SOURCE_SLUG, DEFAULT_SOURCE_SLUG, "Jira", now, now),
+        (DEFAULT_SOURCE_SLUG, JIRA_SOURCE_KIND, "Jira", now, now),
     )
     user_slug = os.environ.get("USER") or os.environ.get("USERNAME") or "local"
     conn.execute(
@@ -224,21 +226,40 @@ def _bootstrap_rows(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _open(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
+def _open(path: Path, timeout: float) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=timeout)
     conn.row_factory = sqlite3.Row
+    # busy_timeout first, so switching to WAL waits out another
+    # connection's lock instead of failing straight away.
+    conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
-def connect(jira_dir: Path) -> sqlite3.Connection:
+# Only these mean the file itself is damaged. Anything else -- notably
+# SQLITE_BUSY/SQLITE_LOCKED ("database is locked") while another process
+# holds a lock -- is transient, and moving a healthy index.db aside for it
+# would throw away a good database.
+_CORRUPTION_ERROR_CODES = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+
+
+def _is_corruption(exc: sqlite3.DatabaseError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:
+        return False
+    # Extended result codes carry the primary code in their low byte.
+    return code in _CORRUPTION_ERROR_CODES or (code & 0xFF) in _CORRUPTION_ERROR_CODES
+
+
+def connect(jira_dir: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
     path = db_path(jira_dir)
     try:
-        conn = _open(path)
+        conn = _open(path, timeout)
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if not _is_corruption(exc):
+            raise
         if path.exists():
             corrupt_path = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
             logger.warning(
@@ -249,7 +270,7 @@ def connect(jira_dir: Path) -> sqlite3.Connection:
                 corrupt_path,
             )
             path.rename(corrupt_path)
-        conn = _open(path)
+        conn = _open(path, timeout)
     _run_migrations(conn)
     _bootstrap_rows(conn)
     return conn
@@ -274,7 +295,9 @@ def item_id(jira_dir: Path, external_key: str, *, source_slug: str = DEFAULT_SOU
         conn.close()
 
 
-def observed_status_categories(jira_dir: Path, *, source_slug: str = DEFAULT_SOURCE_SLUG) -> dict[str, str] | None:
+def observed_status_categories(
+    jira_dir: Path, *, project: str | None = None, source_slug: str = DEFAULT_SOURCE_SLUG
+) -> dict[str, str] | None:
     """Status display name -> Jira's real statusCategory.key, straight from
     the index instead of view.py's file-scan fallback (`local_issues` over
     every issue.json) -- items.status/status_category are computed at
@@ -283,20 +306,24 @@ def observed_status_categories(jira_dir: Path, *, source_slug: str = DEFAULT_SOU
     view.py's observed_status_category_map promises. Returns None (not an
     empty dict) when this source has no indexed items at all, so the
     caller knows to fall back to the file scan instead of reporting a
-    real dataset as having zero observed statuses."""
+    real dataset as having zero observed statuses. With `project`, only that
+    project's items are considered -- two projects' workflows can give the
+    same status name different categories."""
     conn = connect(jira_dir)
     try:
         sid = source_id(conn, source_slug)
         total = conn.execute("SELECT COUNT(*) FROM items WHERE source_id = ?", (sid,)).fetchone()[0]
         if total == 0:
             return None
-        rows = conn.execute(
-            """
+        sql = """
             SELECT DISTINCT status, status_category FROM items
             WHERE source_id = ? AND status IS NOT NULL AND status_category IS NOT NULL
-            """,
-            (sid,),
-        ).fetchall()
+            """
+        params: tuple[Any, ...] = (sid,)
+        if project is not None:
+            sql += " AND project = ?"
+            params = (sid, project)
+        rows = conn.execute(sql, params).fetchall()
     finally:
         conn.close()
     return {row["status"]: row["status_category"] for row in rows}
@@ -315,7 +342,7 @@ _EXTRA_KEYS = (
 
 def reindex_items(
     jira_dir: Path,
-    component_field: str | None = None,
+    component_field: ComponentFields = None,
     *,
     dev_status_field: str | None = None,
     source_slug: str = DEFAULT_SOURCE_SLUG,
@@ -324,7 +351,12 @@ def reindex_items(
     whose key no longer exists there -- never a blanket DELETE before the
     inserts, since that would churn the surrogate id (and any future FK'd
     shadow/link) of every unchanged item in the batch. Idempotent and safe
-    to re-run; unchanged items keep their `id`."""
+    to re-run; unchanged items keep their `id`.
+
+    The index spans every synced project, so pass `component_field` as a
+    per-project mapping (project key -> field) whenever projects can
+    configure different component fields: a single field is applied to
+    every issue."""
     conn = connect(jira_dir)
     try:
         sid = source_id(conn, source_slug)
@@ -443,9 +475,16 @@ def recompute_board_membership(jira_dir: Path, *, source_slug: str = DEFAULT_SOU
     conn = connect(jira_dir)
     try:
         sid = source_id(conn, source_slug)
+        kind_row = conn.execute("SELECT kind FROM sources WHERE id = ?", (sid,)).fetchone()
         rows = conn.execute("SELECT * FROM items WHERE source_id = ?", (sid,)).fetchall()
         items = [_row_to_item(row) for row in rows]
         boards = load_cached_boards(jira_dir)
+        if kind_row is None or kind_row["kind"] != JIRA_SOURCE_KIND:
+            # Jira boards' saved filters describe Jira issues only (and are
+            # evaluated unscoped, since they may span projects) -- a
+            # project-less filter must never pick up another source's items.
+            # Local boards stay source-agnostic.
+            boards = [board for board in boards if board.get("kind") == "local"]
         updates = []
         for item in items:
             enriched = attach_board_fields(dict(item), item["key"], item.get("labels") or [], boards)
@@ -500,6 +539,20 @@ def ensure_source(jira_dir: Path, slug: str, kind: str, display_name: str) -> in
         )
         conn.commit()
         return source_id(conn, slug)
+    finally:
+        conn.close()
+
+
+def delete_source(jira_dir: Path, slug: str) -> None:
+    """Removes a non-default source and, by cascade, every row indexed under
+    it -- for a source the configuration no longer has (e.g. a Freshdesk
+    slug that was renamed). The bootstrapped Jira source is never removed."""
+    if slug == DEFAULT_SOURCE_SLUG:
+        return
+    conn = connect(jira_dir)
+    try:
+        conn.execute("DELETE FROM sources WHERE slug = ?", (slug,))
+        conn.commit()
     finally:
         conn.close()
 
@@ -789,6 +842,17 @@ def count_items(jira_dir: Path, *, source_slug: str = DEFAULT_SOURCE_SLUG) -> in
 
 
 _FIELD_COUNT_COLUMNS = frozenset({"project", "status", "component", "assignee", "priority", "resolution", "item_type"})
+# Where each counted column's effective value lives on an enriched item
+# (see view.effective_indexed_items). Resolution isn't part of that
+# enrichment, so a shadowed item's resolution is counted as stored.
+_FIELD_COUNT_ITEM_KEYS = {
+    "project": "project",
+    "status": "status",
+    "component": "component",
+    "assignee": "assignee",
+    "priority": "priority",
+    "item_type": "type",
+}
 
 
 def field_counts(
@@ -799,6 +863,7 @@ def field_counts(
     board: str | None = None,
     empty_bucket: str = "(none)",
     source_slug: str = DEFAULT_SOURCE_SLUG,
+    component_field: ComponentFields = None,
 ) -> list[tuple[str, int]]:
     """SQL GROUP BY count of one of _FIELD_COUNT_COLUMNS, optionally scoped
     to a set of projects and/or board membership -- backs the Filters
@@ -807,13 +872,15 @@ def field_counts(
     Python first; this answers straight from the index, never decoding a
     row's JSON columns at all).
 
-    Not shadow-corrected: the row-level `has_shadow` union that keeps
-    list_items' actual filtering exactly correct doesn't apply here -- a
-    shadow-edited item's true value for `column` could differ from what's
-    stored until the next reindex, which could make one bucket's count off
-    by one out of the ~14 shadow items on a real dataset. Accepted
-    trade-off for a purely informational count display; the rows actually
-    shown on the page are still exactly correct via list_items/filter_items.
+    Shadow-corrected: the stored columns hold each item's *un-shadowed*
+    values (reindex_items never applies a shadow), and these rows are the
+    Filters panel's entire option list -- so a value that exists only in a
+    local shadow (a status changed locally to one no indexed row has) would
+    otherwise be impossible to select. Each has_shadow row is moved from
+    its stored bucket to its effective one (and in or out of `board` by its
+    effective membership); only the few shadowed items are enriched.
+    `component_field` (a field or per-project mapping) derives their
+    effective component, as everywhere else.
     """
     if column not in _FIELD_COUNT_COLUMNS:
         raise ValueError(f"{column!r} is not in _FIELD_COUNT_COLUMNS")
@@ -826,6 +893,11 @@ def field_counts(
             placeholders = ", ".join("?" for _ in projects)
             conditions.append(f"project IN ({placeholders})")
             params.extend(projects)
+        # Board membership can itself change with a shadow, so shadowed rows
+        # are scoped by project only and their board checked below.
+        shadow_rows = conn.execute(
+            f"SELECT * FROM items WHERE {' AND '.join(conditions)} AND has_shadow = 1", params
+        ).fetchall()
         if board:
             conditions.append("EXISTS (SELECT 1 FROM json_each(boards) WHERE json_each.value = ?)")
             params.append(board)
@@ -839,7 +911,17 @@ def field_counts(
     for row in rows:
         value = row["value"] or empty_bucket
         counts[value] = counts.get(value, 0) + row["n"]
-    return sorted(counts.items(), key=lambda pair: pair[0].lower())
+    stored_items = [_row_to_item(row) for row in shadow_rows]
+    effective_items = effective_indexed_items(jira_dir, stored_items, component_field)
+    item_key = _FIELD_COUNT_ITEM_KEYS.get(column)
+    for row, stored, effective in zip(shadow_rows, stored_items, effective_items, strict=True):
+        if not board or board in stored["boards"]:
+            value = row[column] or empty_bucket
+            counts[value] = counts.get(value, 0) - 1
+        if not board or board in (effective.get("boards") or []):
+            value = (effective.get(item_key) if item_key else row[column]) or empty_bucket
+            counts[value] = counts.get(value, 0) + 1
+    return sorted(((value, n) for value, n in counts.items() if n > 0), key=lambda pair: pair[0].lower())
 
 
 def distinct_projects_for_board(jira_dir: Path, board: str, *, source_slug: str = DEFAULT_SOURCE_SLUG) -> set[str]:
