@@ -64,6 +64,9 @@ from .shadow import (
     ShadowError,
     add_comment,
     commit_shadow,
+    create_draft,
+    discard_draft,
+    is_draft_key,
     push_shadows,
     refresh_local_issue_after_push,
     render_diff,
@@ -288,7 +291,15 @@ def build_parser() -> argparse.ArgumentParser:
     issue_parser.set_defaults(help_parser=issue_parser)
     issue_subparsers = issue_parser.add_subparsers(dest="issue_command")
 
-    issue_create = issue_subparsers.add_parser("create", help="Create a Jira issue and sync it locally")
+    issue_create = issue_subparsers.add_parser(
+        "create",
+        help="Stage a new issue as a local draft (default), or create it in Jira with --push",
+        description=(
+            "Stage a new issue as a local draft (DRAFT-<n>) to review with `shadow status/diff/report` "
+            "and create later with `shadow push`. --push creates it in Jira immediately instead; "
+            "--dry-run only prints the fields Jira would receive."
+        ),
+    )
     issue_create.add_argument(
         "--type", default=None, help="Issue type name. Required via this flag or [issue].default_type in config."
     )
@@ -296,9 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
     issue_create.add_argument("--description")
     issue_create.add_argument("--description-file")
     issue_create.add_argument("--component", help="Effective workbench component value")
-    issue_create.add_argument("--parent", help="Parent issue key, usually an Epic")
+    issue_create.add_argument("--parent", help="Parent issue key, usually an Epic; may be a draft key (DRAFT-<n>)")
     issue_create.add_argument("--priority", help="Priority name")
-    issue_create.add_argument("--dry-run", action="store_true")
+    issue_create_mode = issue_create.add_mutually_exclusive_group()
+    issue_create_mode.add_argument("--dry-run", action="store_true", help="Print the create payload; stage nothing")
+    issue_create_mode.add_argument("--push", action="store_true", help="Create the issue in Jira now, not as a draft")
 
     meta_parser = subparsers.add_parser("meta", help="Manage cached Jira project metadata")
     meta_parser.add_argument("--project", default=os.environ.get("JIRA_PROJECT"))
@@ -462,7 +475,10 @@ def build_parser() -> argparse.ArgumentParser:
     commit_parser = shadow_subparsers.add_parser("commit", help="Mark local shadow changes ready")
     commit_parser.add_argument("keys", nargs="+")
 
-    shadow_subparsers.add_parser("status", help="List local shadow changes")
+    shadow_subparsers.add_parser("status", help="List local shadow changes and drafts")
+
+    discard_parser = shadow_subparsers.add_parser("discard", help="Delete local draft issues (DRAFT-<n>)")
+    discard_parser.add_argument("keys", nargs="+")
 
     push_parser = shadow_subparsers.add_parser("push", help="Push committed local shadow changes")
     push_parser.add_argument("keys", nargs="*")
@@ -983,6 +999,46 @@ def issue_description(args: argparse.Namespace) -> str:
     return str(args.description or "")
 
 
+def create_issue_draft(
+    args: argparse.Namespace,
+    jira_dir: Path,
+    project: object | None,
+    component_field: object | None,
+    issue_type: object | None,
+) -> int:
+    """`issue create` without --push/--dry-run: stage locally, no Jira call.
+
+    Raises IssueError (reported like every other `issue create` failure) for
+    what can be checked offline; type/component/priority validity against
+    Jira's create metadata is checked by `shadow push --dry-run` or the push.
+    """
+    project_key = str(project or "").strip()
+    if not project_key:
+        raise IssueError("no project: pass --project or set a default project in config.toml")
+    if not issue_type or not str(issue_type).strip():
+        raise IssueError(
+            "issue type is required: pass --type or set [issue].default_type in ~/.config/jira-wb/config.toml"
+        )
+    try:
+        draft = create_draft(
+            jira_dir,
+            project=project_key,
+            fields={
+                "type": str(issue_type).strip(),
+                "summary": str(args.summary),
+                "description": issue_description(args),
+                "component": args.component,
+                "parent": args.parent,
+                "priority": args.priority,
+            },
+            component_field=str(component_field or "components"),
+        )
+    except ShadowError as exc:
+        raise IssueError(str(exc)) from exc
+    print(f"drafted {draft['key']}: {draft['fields']['summary']} (not in Jira yet; `shadow push` creates it)")
+    return 0
+
+
 def run_issue(
     args: argparse.Namespace,
     jira_dir: Path,
@@ -995,7 +1051,16 @@ def run_issue(
     *,
     index_component_fields: dict[str, str | None] | None = None,
 ) -> int:
+    if args.issue_command == "create" and not (args.dry_run or args.push):
+        return create_issue_draft(args, jira_dir, project, component_field, issue_type)
+
     if args.issue_command == "create":
+        parent_arg = str(args.parent).strip() if args.parent else ""
+        if args.push and is_draft_key(parent_arg, jira_dir):
+            raise IssueError(
+                f"parent {parent_arg} is a draft with no Jira key yet: stage this issue as a draft too "
+                "(omit --push) and `shadow push` both"
+            )
         api_project, client = api_client_from_config(project, jira_url, jira_email, jira_api_token)
         if is_project_read_only(jira_dir, api_project):
             raise IssueError(f"cannot create an issue: project {api_project} is read-only")
@@ -1413,10 +1478,23 @@ def run_shadow(args: argparse.Namespace, jira_dir: Path, config: object) -> int:
             print("no local shadow changes")
             return 0
         for row in rows:
+            if row.get("draft"):
+                parent = f" parent={row['parent']}" if row.get("parent") else ""
+                print(f"{row['key']} {row['state']} new {row['project']} {row['type']}{parent}: {row['summary']}")
+                continue
             print(
                 f"{row['key']} {row['state']} "
-                f"fields={row['fields']} comments={row['comments']} baseUpdated={row['baseUpdated']}"
+                f"fields={row['fields']} comments={row['comments']}"
+                + f" baseUpdated={row['baseUpdated']}"
             )
+        return 0
+
+    if args.shadow_command == "discard":
+        for key in args.keys:
+            if not is_draft_key(key, jira_dir):
+                raise ShadowError(f"{key} is not a draft; only DRAFT-<n> keys can be discarded")
+            discard_draft(jira_dir, key)
+            print(f"{key}: discarded draft")
         return 0
 
     if args.shadow_command == "push":
@@ -1442,10 +1520,17 @@ def run_shadow(args: argparse.Namespace, jira_dir: Path, config: object) -> int:
             component_field_for=config.component_field_for_issue,
             index_component_fields=config.component_fields_by_project(),
         )
-        print(
-            f"push summary: pushed={result.pushed} skipped={result.skipped} "
-            f"blocked={result.blocked} failed={result.failed}"
-        )
+        if args.dry_run:
+            # Nothing was sent: say so, rather than "pushed=N".
+            print(
+                f"dry-run summary (nothing sent to Jira): would push={result.pushed} skipped={result.skipped} "
+                f"blocked={result.blocked} failed={result.failed}"
+            )
+        else:
+            print(
+                f"push summary: pushed={result.pushed} skipped={result.skipped} "
+                f"blocked={result.blocked} failed={result.failed}"
+            )
         if result.errors:
             print("push errors:", file=sys.stderr)
             for error in result.errors:

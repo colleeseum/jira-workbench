@@ -411,16 +411,16 @@ A local board can also define its own **Active filter** row — a Jira board's a
 
 ## Creating issues
 
-Create a Jira issue and sync it locally from the command line:
+`issue create` stages a new issue as a local **draft** by default. Nothing is sent to Jira until you review it and run `shadow push` (see [Draft issues](#draft-issues)). Pass `--push` to create the issue in Jira immediately and sync it locally:
 
 ```bash
-jira-wb issue create --summary "Fix helm chart values" --type Story --component helm-chart
+jira-wb issue create --summary "Fix helm chart values" --type Story --component helm-chart   # draft
 jira-wb issue create --summary "Fix helm chart values" --type Bug --priority High \
-  --parent SAT-100 --description "Steps to reproduce..."
+  --parent SAT-100 --description "Steps to reproduce..." --push                              # live now
 jira-wb issue create --summary "Dry run only" --type Story --dry-run
 ```
 
-`--type` is required -- pass it explicitly, or set `[issue].default_type` in `config.toml` to skip typing it every time (`--type` still overrides the configured default for one run). There's no built-in fallback name, since which issue types actually exist is entirely up to your project. Which of `--component`, `--parent`, and `--priority` are accepted depends on the issue type's create screen in Jira -- passing one that type doesn't support fails with an error rather than being silently dropped. `--dry-run` prints the fields that would be sent instead of creating the issue.
+`--type` is required -- pass it explicitly, or set `[issue].default_type` in `config.toml` to skip typing it every time (`--type` still overrides the configured default for one run). There's no built-in fallback name, since which issue types actually exist is entirely up to your project. Which of `--component`, `--parent`, and `--priority` are accepted depends on the issue type's create screen in Jira -- passing one that type doesn't support fails with an error rather than being silently dropped. `--dry-run` prints the fields that would be sent instead of creating the issue. A draft is not checked against the type's create screen until it is pushed (or validated with `shadow push --dry-run`); `--push` and `--dry-run` check it right away.
 
 A richer version of the same flow is available from the interactive `view`: press `c` from the index to open a New issue screen -- one screen, laid out like the work-item Detail view (a Field/Value table), covering the same fields Detail shows for an existing issue except Comments and the `O`-toggled Other fields: Summary, Description, Type, Status, Priority, Version, Assignee, Reporter, Parent, Component, Labels. Each editable in place with Enter (a picker or text prompt, same widgets used everywhere else in the app), except Status. Press `p` to create (asks to confirm first); `q`/Esc cancels.
 
@@ -515,6 +515,8 @@ Add a local comment:
 jira-wb shadow comment SAT-1 "Local draft comment"
 ```
 
+
+
 Review and mark changes ready:
 
 ```bash
@@ -542,6 +544,32 @@ Current push support is intentionally narrow to the Jira REST API fields Jira Wo
 
 Other fields, such as `fix_version`, can be stored locally and diffed, but push refuses them until the field-edit adapter is added.
 
+### Draft issues
+
+A draft is a brand-new issue staged locally. It has no Jira key yet, so it gets a placeholder key, `DRAFT-<n>`, and is stored in `drafts/DRAFT-<n>.json` under the cache directory, separate from synced issues (a sync or refresh never touches it). Draft numbers are never reused.
+
+```bash
+jira-wb issue create --type Epic  --summary "Migrate sandboxes"                       # -> DRAFT-1
+jira-wb issue create --type Story --summary "Pilot" --parent DRAFT-1 \
+  --component iac-fluxcd --priority High --description-file pilot.txt                 # -> DRAFT-2
+jira-wb shadow status                       # lists drafts with type, parent and summary
+jira-wb shadow diff DRAFT-2                 # every field shown as new
+jira-wb shadow set DRAFT-2 summary "Pilot migration"
+jira-wb shadow unset DRAFT-2 priority
+jira-wb shadow discard DRAFT-2              # delete a draft
+jira-wb shadow push --dry-run               # validate every draft against Jira's create metadata; creates nothing
+jira-wb shadow push                         # create drafts (and push other shadow edits)
+```
+
+- **Draft fields:** `type`, `summary`, `description`, `component`, `priority`, `parent`, `fixVersion`, `labels` (a list, or comma-separated), `assignee`. `type` and `summary` are required. The reporter is the account behind your API credentials, as with `--push`.
+- **Push order:** draft creation and existing-issue updates share one parent dependency order, including parent promotions. Dry runs validate dependencies without changing local files.
+- **Parents:** a draft's parent may be a real key or another draft. Push creates parents before children, whatever order they were drafted in, then rewrites every `DRAFT-n` parent reference (in other drafts and in existing issues' shadows) to the new real key. A child is blocked, not created parentless, when its draft parent fails to create or isn't part of the push. A parent pushed in an earlier run is still resolved (mapping kept in `drafts/_pushed.json`). A draft can't be discarded while another draft names it as parent.
+- **Validation:** drafting is offline and only checks what it can locally (required fields, project read-only, draft parent exists). Whether the issue type accepts each field is checked against Jira's create metadata at push time; `shadow push --dry-run` runs that check with read-only Jira calls. When the type's create screen lacks an optional field (`component`, `priority`, `fixVersion`, `labels`, `assignee`) -- e.g. a Task that can't take a fix version on create -- the issue is created without it and the field is set by an update right after; the dry run lists those as "would set … after create". If that update fails, the issue still exists and the push reports a failure with its created key. `parent` can't be deferred: a type whose create screen has no parent slot fails.
+- **Web UI:** the New issue form has a **Save as draft** button next to **Create issue**. Drafts appear on the *Review & push* page with their fields and a **Discard draft** button, the Items list's review button counts them, and **Push** creates them along with other staged changes. Board-section placement selected with the section's **+** button is saved with the draft, shown in review, and applied after creation. Push failures display the created key and the failed update or placement. Parents are pushed before children across projects.
+
+The terminal UI continues to create issues immediately after confirmation.
+Use the CLI or web form to save a local draft.
+
 ## Development
 
 ```bash
@@ -561,21 +589,3 @@ git push origin v0.1.0
 ```
 
 The workflow builds the wheel and source distribution, runs tests, smoke-tests the generated wheel, and publishes a GitHub Release.
-
-### Local draft storage
-
-New-issue drafts use `DRAFT-<n>` identities and live in `drafts/` under the
-shared cache. Numbers are never reused after discard. This leaves existing
-synced issue and shadow paths unchanged. Drafts support local field edits,
-commit, status, diff and report; discarding a parent with child drafts is refused.
-
-CLI and web creation entry points are added separately; this layer only stores
-and inspects drafts locally.
-
-Draft pushing creates parents before children, records permanent Jira keys in
-`drafts/_pushed.json`, and rewrites local parent references before continuing.
-Dry runs validate create metadata without creating issues. Optional fields absent
-from the create screen are applied after creation. A failed post-create update is
-reported as a push failure with the created key so retrying cannot create a second issue.
-Draft creation and existing-issue updates share one dependency order, including
-parent promotions. Dry runs validate these dependencies without changing local files.

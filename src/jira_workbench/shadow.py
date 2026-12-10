@@ -1159,6 +1159,7 @@ def create_draft(
     project: str,
     fields: dict[str, Any],
     component_field: str = "components",
+    placement: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     project = project.strip().upper()
     if not project:
@@ -1182,6 +1183,8 @@ def create_draft(
         "createdAt": now(),
         "updatedAt": now(),
     }
+    if placement is not None:
+        draft["placement"] = dict(placement)
     save_draft(jira_dir, draft)
     return draft
 
@@ -1281,6 +1284,9 @@ def render_draft(jira_dir: Path, key: str) -> str:
     draft = require_draft(jira_dir, key)
     fields = draft.get("fields") if isinstance(draft.get("fields"), dict) else {}
     lines = [f"{draft['key']} (new {draft.get('project')} issue, {draft.get('state', 'working')})"]
+    placement = draft.get("placement")
+    if isinstance(placement, dict):
+        lines.append(f"+ board placement: {placement.get('boardId')} / {placement.get('scope')}")
     for field in DRAFT_FIELD_ORDER:
         if field not in fields:
             continue
@@ -1536,6 +1542,24 @@ def push_drafts(
             except Exception as exc:  # noqa: BLE001 -- the issue exists; report, don't undo
                 error = f"{key}: created {real_key}, but setting {', '.join(sorted(deferred))} failed: {exc}"
                 failed += 1
+                errors.append(error)
+                if progress:
+                    progress(error)
+        placement = draft.get("placement")
+        if isinstance(placement, dict):
+            from .metadata import move_issue_to_backlog, move_issue_to_board, refresh_boards_api
+
+            try:
+                if placement.get("scope") == "backlog":
+                    move_issue_to_backlog(jira_client, placement.get("boardId"), real_key)
+                elif placement.get("scope") == "active":
+                    move_issue_to_board(jira_client, placement.get("boardId"), real_key)
+                else:
+                    raise ShadowError("invalid saved board scope")
+                refresh_boards_api(jira_dir, project, jira_client, str(draft.get("componentField") or component_field))
+            except Exception as exc:
+                failed += 1
+                error = f"{key}: created {real_key}, but board placement failed: {exc}"
                 errors.append(error)
                 if progress:
                     progress(error)
