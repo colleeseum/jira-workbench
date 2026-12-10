@@ -24,6 +24,7 @@ from jira_workbench.metadata import (
     fetch_project_access_members,
     fetch_project_actors_internal,
     fetch_rank_field_id,
+    rank_custom_field_number,
     field_clause_names,
     format_boards,
     format_component_field_option_cache,
@@ -60,6 +61,7 @@ from jira_workbench.metadata import (
     refresh_versions_api,
     remember_field_names,
     resolve_version_id,
+    seed_project_registry,
     set_board_active,
     set_component_archived,
     set_local_board_filters,
@@ -322,6 +324,30 @@ def test_is_project_read_only_true_for_a_registered_read_only_project(tmp_path: 
 def test_is_project_read_only_permissive_when_registry_missing_or_project_unknown(tmp_path: Path) -> None:
     assert is_project_read_only(tmp_path, "SAT") is False
     assert is_project_read_only(tmp_path, None) is False
+
+
+def test_seed_project_registry_adds_missing_projects_and_tightens_to_read_only(tmp_path: Path) -> None:
+    write_project_registry(
+        tmp_path,
+        (ProjectSettings(key="SAT", default=True), ProjectSettings(key="OTHERPROJ", read_only=True)),
+    )
+
+    seed_project_registry(
+        tmp_path,
+        (
+            ProjectSettings(key="SAT", read_only=True),
+            ProjectSettings(key="OTHERPROJ", read_only=False),
+            ProjectSettings(key="NEW", read_only=True),
+        ),
+    )
+
+    # SAT flipped to read-only without a sync takes effect; OTHERPROJ is never
+    # loosened by seeding (only sync's full write may clear read-only).
+    assert load_project_registry(tmp_path) == {
+        "SAT": {"readOnly": True, "default": True},
+        "OTHERPROJ": {"readOnly": True, "default": False},
+        "NEW": {"readOnly": True, "default": False},
+    }
 
 
 def test_load_board_settings_permissive_when_missing(tmp_path: Path) -> None:
@@ -973,12 +999,19 @@ def test_fetch_rank_field_id_returns_none_when_no_rank_field_exists() -> None:
     assert fetch_rank_field_id(NoRankClient()) is None
 
 
+def test_rank_custom_field_number_rejects_an_unexpected_field_id() -> None:
+    # Jira Cloud's issue/rank rejects the "customfield_N" id with 400; only the number is valid.
+    assert rank_custom_field_number("customfield_10019") == 10019
+    with pytest.raises(MetadataError, match="unexpected Rank field id"):
+        rank_custom_field_number("rank")
+
+
 def test_rank_issue_before_calls_update_rank() -> None:
     client = AgileWriteClient()
 
     rank_issue_before(client, "SAT-142", "SAT-100", "customfield_10019")
 
-    assert client.calls == [("update_rank", (("SAT-142",), "SAT-100", "customfield_10019"))]
+    assert client.calls == [("update_rank", (("SAT-142",), "SAT-100", 10019))]
 
 
 def test_rank_issue_after_puts_a_rank_after_operation() -> None:
@@ -992,17 +1025,17 @@ def test_rank_issue_after_puts_a_rank_after_operation() -> None:
             "put",
             (
                 "rest/agile/1.0/issue/rank",
-                {"issues": ["SAT-142"], "rankAfterIssue": "SAT-100", "rankCustomFieldId": "customfield_10019"},
+                {"issues": ["SAT-142"], "rankAfterIssue": "SAT-100", "rankCustomFieldId": 10019},
             ),
         )
     ]
 
 
-def test_refresh_boards_api_implicitly_scopes_a_project_less_filter_to_its_own_project(tmp_path: Path) -> None:
-    # A board's saved filter doesn't have to mention "project" at all --
-    # Jira itself still only ever shows that board's own project's issues,
-    # so the compiled predicate must be scoped the same way even though
-    # the JQL text alone never says so.
+def test_refresh_boards_api_keeps_a_project_less_filter_unscoped(tmp_path: Path) -> None:
+    # Regression (#52 review): a company-managed board's saved filter may
+    # span several projects; the project the board was discovered through
+    # must not be AND-ed into it, or other synced projects' issues are
+    # wrongly excluded.
     class ProjectLessFilterClient(ApiClient):
         def get(self, path: str, params: dict[str, object] | None = None) -> object:
             if path == "rest/api/2/filter/10089":
@@ -1013,13 +1046,7 @@ def test_refresh_boards_api_implicitly_scopes_a_project_less_filter_to_its_own_p
 
     sat_board = next(board for board in cache["boards"] if board["name"] == "SAT board")
     assert sat_board["unsupportedReason"] is None
-    assert sat_board["predicate"] == {
-        "op": "and",
-        "clauses": [
-            {"op": "eq", "field": "project", "value": "SAT"},
-            {"op": "eq", "field": "component", "value": "helm-chart"},
-        ],
-    }
+    assert sat_board["predicate"] == {"op": "eq", "field": "component", "value": "helm-chart"}
 
 
 def test_refresh_boards_api_wraps_client_errors(tmp_path: Path) -> None:

@@ -261,6 +261,45 @@ def test_push_shadows_resolves_the_component_field_per_issue(tmp_path: Path) -> 
     assert (tmp_path / "components/api-team/PLAT-1/issue.json").exists()
 
 
+def test_push_rebuilds_the_index_with_each_projects_own_component_field(tmp_path: Path) -> None:
+    # Every issue carries values in both fields (SAT's customfield_10071 and PLAT's native
+    # components), as do PushJiraClient's refreshed issues. Each push rebuilds the whole index;
+    # whichever project triggers it, every issue's indexed component must come from its own
+    # project's field, not the pushing project's.
+    from jira_workbench.db import list_items
+
+    for key in ("SAT-1", "PLAT-1"):
+        write_json(
+            tmp_path / f"components/old/{key}/issue.json",
+            {
+                "key": key,
+                "fields": {
+                    "updated": "2026-07-20T00:00:00.000+0000",
+                    "summary": "Old",
+                    "components": [{"name": "api-team"}],
+                    "customfield_10071": {"value": "helm-chart"},
+                },
+            },
+        )
+    client = PushJiraClient("2026-07-20T00:00:00.000+0000")
+    fields = {"SAT": "customfield_10071", "PLAT": None}
+
+    for key in ("PLAT-1", "SAT-1", "PLAT-1"):
+        set_field(tmp_path, key, "summary", f"New {key}")
+        commit_shadow(tmp_path, key)
+        result = push_shadows(
+            tmp_path,
+            [key],
+            client,
+            progress=None,
+            component_field=fields[key.split("-")[0]] or "components",
+            index_component_fields=fields,
+        )
+        assert result.pushed == 1
+        indexed = {item["key"]: item["component"] for item in list_items(tmp_path)}
+        assert indexed == {"SAT-1": "helm-chart", "PLAT-1": "api-team"}, f"after pushing {key}"
+
+
 class ChangelogJiraClient(PushJiraClient):
     """Like Jira, returns the changelog only when it is requested with expand=changelog."""
 
@@ -417,6 +456,76 @@ def test_set_field_allowed_when_no_registry_exists_at_all(tmp_path: Path) -> Non
     shadow = load_shadow(jira_dir, "SAT-1")
     assert shadow is not None
     assert shadow["fields"]["summary"] == "New summary"
+
+
+def test_push_refuses_field_edits_staged_before_the_project_became_read_only(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    set_field(jira_dir, "SAT-1", "summary", "New summary")
+    set_field(jira_dir, "SAT-1", "status", "Done")
+    commit_shadow(jira_dir, "SAT-1")
+    write_project_registry(jira_dir, (ProjectSettings(key="SAT", read_only=True),))
+    client = PushJiraClient("2026-07-20T00:00:01.000+0000")
+
+    result = push_shadows(jira_dir, ["SAT-1"], client, progress=None)
+
+    assert result.failed == 1
+    assert result.pushed == 0
+    assert "project SAT is read-only" in result.errors[0]
+    assert client.update_calls == []
+    assert client.transition_calls == []
+    assert load_shadow(jira_dir, "SAT-1")["fields"] == {"summary": "New summary", "status": "Done"}
+
+
+def test_push_dry_run_reports_read_only_field_edits_as_refused(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    set_field(jira_dir, "SAT-1", "summary", "New summary")
+    write_project_registry(jira_dir, (ProjectSettings(key="SAT", read_only=True),))
+
+    result = push_shadows(
+        jira_dir, ["SAT-1"], PushJiraClient("2026-07-20T00:00:01.000+0000"), dry_run=True, progress=None
+    )
+
+    assert result.failed == 1
+    assert "read-only" in result.errors[0]
+
+
+def test_push_still_pushes_comment_only_shadows_on_a_read_only_project(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    write_project_registry(jira_dir, (ProjectSettings(key="SAT", read_only=True),))
+    add_comment(jira_dir, "SAT-1", "Local comment")
+    edit_comment(jira_dir, "SAT-1", "10001", "Edited body")
+    delete_comment(jira_dir, "SAT-1", "10002")
+    client = PushJiraClient("2026-07-20T00:00:01.000+0000")
+
+    result = push_shadows(jira_dir, ["SAT-1"], client, progress=None)
+
+    assert result.pushed == 1
+    assert client.add_comment_calls == [("SAT-1", "Local comment")]
+    assert client.edit_comment_calls == [("SAT-1", "10001", "Edited body")]
+    assert len(client.deleted_paths) == 1
+    assert load_shadow(jira_dir, "SAT-1") is None
+
+
+def test_push_of_a_mixed_shadow_on_a_read_only_project_pushes_comments_and_keeps_fields_staged(
+    tmp_path: Path,
+) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    set_field(jira_dir, "SAT-1", "summary", "New summary")
+    set_status_change(jira_dir, "SAT-1", resolution="Done")
+    add_comment(jira_dir, "SAT-1", "Local comment")
+    write_project_registry(jira_dir, (ProjectSettings(key="SAT", read_only=True),))
+    client = PushJiraClient("2026-07-20T00:00:01.000+0000")
+
+    result = push_shadows(jira_dir, ["SAT-1"], client, progress=None)
+
+    assert result.failed == 1
+    assert "comments pushed" in result.errors[0]
+    assert client.add_comment_calls == [("SAT-1", "Local comment")]
+    assert client.update_calls == []
+    remaining = load_shadow(jira_dir, "SAT-1")
+    assert remaining["fields"] == {"summary": "New summary"}
+    assert remaining["statusChange"] == {"resolution": "Done"}
+    assert remaining["comments"] == []
 
 
 def test_set_field_and_delete_shadow_keep_the_sql_index_has_shadow_flag_current(tmp_path: Path) -> None:
@@ -804,3 +913,37 @@ def test_user_payload_resolves_a_project_member_not_on_any_synced_issue(tmp_path
 
     assert user_payload(tmp_path, "Elena Smith") == {"accountId": "712020:abc"}
     assert user_payload(tmp_path, "(unassigned)") is None
+
+
+@pytest.mark.parametrize('cached', [True, False])
+def test_user_payload_scopes_duplicate_display_names_to_target_project(tmp_path: Path, cached: bool) -> None:
+    from jira_workbench.shadow import user_payload
+    from jira_workbench.sync import write_json
+
+    for project, account_id in [('AAA', 'other-id'), ('SAT', 'target-id')]:
+        user = {'accountId': account_id, 'displayName': 'Same Name'}
+        if cached:
+            write_json(tmp_path / f'meta/{project}/assignees.json', {'assignees': [user]})
+        else:
+            write_json(tmp_path / f'components/example/{project}-1/issue.json', {
+                'key': f'{project}-1', 'fields': {'project': {'key': project}, 'assignee': user},
+            })
+
+    assert user_payload(tmp_path, 'Same Name', project='SAT') == {'accountId': 'target-id'}
+
+
+def test_push_resolves_assignee_in_the_issues_project(tmp_path: Path) -> None:
+    from jira_workbench.sync import write_json
+
+    jira_dir = synced_jira_dir(tmp_path)
+    for project, account_id in [('AAA', 'other-id'), ('SAT', 'target-id')]:
+        write_json(jira_dir / f'meta/{project}/assignees.json', {
+            'assignees': [{'accountId': account_id, 'displayName': 'Same Name'}],
+        })
+    set_field(jira_dir, 'SAT-1', 'assignee', 'Same Name')
+    client = PushJiraClient("2026-07-20T00:00:01.000+0000")
+
+    result = push_shadows(jira_dir, ['SAT-1'], client)
+
+    assert result.pushed == 1
+    assert client.update_calls == [('SAT-1', {'assignee': {'accountId': 'target-id'}}, False)]
