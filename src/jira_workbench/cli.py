@@ -63,12 +63,14 @@ from .service import (
 from .shadow import (
     ShadowError,
     add_comment,
+    add_link,
     commit_shadow,
     create_draft,
     discard_draft,
     is_draft_key,
     push_shadows,
     refresh_local_issue_after_push,
+    remove_link,
     render_diff,
     set_field,
     set_status_change,
@@ -456,6 +458,20 @@ def build_parser() -> argparse.ArgumentParser:
     comment_parser = shadow_subparsers.add_parser("comment", help="Add a local-only comment")
     comment_parser.add_argument("key")
     comment_parser.add_argument("body")
+
+    for name, help_text in (
+        ("link", "Stage a new issue link, e.g. link SAT-2 SAT-1 --type Duplicate (SAT-2 duplicates SAT-1)"),
+        ("unlink", "Drop a staged (not yet pushed) issue link"),
+    ):
+        link_parser = shadow_subparsers.add_parser(name, help=help_text)
+        link_parser.add_argument("key", help="Issue the link is staged on")
+        link_parser.add_argument("target", help="Issue to link to")
+        link_parser.add_argument("--type", required=True, help="Link type name, e.g. Duplicate, Blocks, Relates")
+        link_parser.add_argument(
+            "--inward",
+            action="store_true",
+            help="Use the type's inward phrase (target <outward phrase> key) instead of the outward one",
+        )
 
     status_change_parser = shadow_subparsers.add_parser(
         "status-change",
@@ -1428,6 +1444,16 @@ def run_shadow(args: argparse.Namespace, jira_dir: Path, config: object) -> int:
         print(f"{args.key}: added local comment")
         return 0
 
+    if args.shadow_command in {"link", "unlink"}:
+        direction = "inward" if args.inward else "outward"
+        if args.shadow_command == "link":
+            add_link(jira_dir, args.key, args.type, args.target, direction=direction)
+            print(f"{args.key}: staged {args.type} link ({direction}) to {args.target}")
+        else:
+            remove_link(jira_dir, args.key, args.type, args.target, direction=direction)
+            print(f"{args.key}: dropped staged {args.type} link ({direction}) to {args.target}")
+        return 0
+
     if args.shadow_command == "status-change":
         set_status_change(jira_dir, args.key, resolution=args.resolution)
         if args.resolution:
@@ -1485,6 +1511,7 @@ def run_shadow(args: argparse.Namespace, jira_dir: Path, config: object) -> int:
             print(
                 f"{row['key']} {row['state']} "
                 f"fields={row['fields']} comments={row['comments']}"
+                + (f" links={row['links']}" if row.get("links") else "")
                 + f" baseUpdated={row['baseUpdated']}"
             )
         return 0

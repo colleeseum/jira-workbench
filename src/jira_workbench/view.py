@@ -22,7 +22,7 @@ from .metadata import (
     normalize_versions,
     version_name,
 )
-from .shadow import is_draft_key, load_shadow, render_diff, render_draft
+from .shadow import describe_link, is_draft_key, load_shadow, render_diff, render_draft
 from .sync import (
     FALLBACK_DONE_STATUS_NAMES,
     ComponentFields,
@@ -2369,6 +2369,10 @@ def diffable_issue_text(
         lines.append("Comments")
         lines.append("--------")
         lines.append(comments)
+    links = as_list(shadow.get("links")) if shadow is not None else []
+    if links:
+        lines.extend(["", "Staged links", "------------"])
+        lines.extend(describe_link(link) for link in links if isinstance(link, dict))
     return "\n".join(lines)
 
 
@@ -2465,7 +2469,8 @@ def has_shadow_changes(shadow: dict[str, Any] | None) -> bool:
     comment_edits = as_dict(shadow.get("commentEdits"))
     comment_deletes = as_list(shadow.get("commentDeletes"))
     status_change = as_dict(shadow.get("statusChange"))
-    return bool(fields or comments or comment_edits or comment_deletes or status_change)
+    links = as_list(shadow.get("links"))
+    return bool(fields or comments or comment_edits or comment_deletes or status_change or links)
 
 
 def format_shadow_summary(shadow: dict[str, Any]) -> list[str]:
@@ -2487,6 +2492,9 @@ def format_shadow_summary(shadow: dict[str, Any]) -> list[str]:
         f"Fields: {field_count}",
         f"Comments: {comment_count}",
     ]
+    links = [link for link in as_list(shadow.get("links")) if isinstance(link, dict)]
+    if links:
+        lines.append(f"Links: {len(links)}")
     status_change = as_dict(shadow.get("statusChange"))
     resolution = display_name(status_change.get("resolution"))
     if resolution:
@@ -2525,6 +2533,10 @@ def shadow_change_summary(shadow: dict[str, Any], jira_dir: Path, key: str) -> l
     resolution = display_name(status_change.get("resolution"))
     if resolution:
         parts.append(f"resolution: {resolution}")
+
+    links = [link for link in as_list(shadow.get("links")) if isinstance(link, dict)]
+    if links:
+        parts.append("links: " + "; ".join(describe_link(link) for link in links))
 
     state = display_name(shadow.get("state"))
     if state and state != "working":
@@ -2670,6 +2682,12 @@ def detailed_shadow_report_lines(jira_dir: Path, keys: list[str]) -> list[str]:
             for comment in comments:
                 if isinstance(comment, dict):
                     lines.append(f"- [{display_name(comment.get('state')) or 'working'}] {comment.get('body', '')}")
+
+        links = [link for link in as_list(shadow.get("links")) if isinstance(link, dict)]
+        if links:
+            lines.append("Links:")
+            for link in links:
+                lines.append(f"- [{display_name(link.get('state')) or 'working'}] {key} {describe_link(link)}")
 
         lines.append("")
 

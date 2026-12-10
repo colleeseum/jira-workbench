@@ -268,6 +268,109 @@ def remove_local_comment(jira_dir: Path, key: str, comment_id: str) -> dict[str,
     return shadow
 
 
+
+LINK_DIRECTIONS = ("outward", "inward")
+
+
+
+def shadow_links(shadow: dict[str, Any] | None) -> list[dict[str, Any]]:
+    links = shadow.get("links") if shadow is not None else None
+    return [link for link in links if isinstance(link, dict)] if isinstance(links, list) else []
+
+
+
+def describe_link(link: dict[str, Any]) -> str:
+    arrow = "->" if link.get("direction", "outward") == "outward" else "<-"
+    return f"{link.get('type')} {arrow} {link.get('key')}"
+
+
+
+def add_link(jira_dir: Path, key: str, link_type: str, target: str, *, direction: str = "outward") -> dict[str, Any]:
+    """Stage a new issue link from ``key`` to ``target``.
+
+    ``direction`` follows Jira's own read representation of a link on ``key``:
+    "outward" means ``key`` <outward phrase> ``target`` (for Duplicate:
+    "SAT-2 duplicates SAT-1"), "inward" the reverse. The link is pushed with
+    the issue-edit ``update.issuelinks.add`` operation, which uses the same
+    convention, so there is no inward/outward swap to get wrong.
+    """
+    if is_draft_key(key, jira_dir) or is_draft_key(target, jira_dir):
+        raise ShadowError("links on draft issues are not supported; push the draft first")
+    if direction not in LINK_DIRECTIONS:
+        raise ShadowError(f"link direction must be one of {', '.join(LINK_DIRECTIONS)}")
+    if target == key:
+        raise ShadowError(f"{key}: cannot link an issue to itself")
+    if not link_type.strip():
+        raise ShadowError("link type is required")
+    raise_if_project_read_only(jira_dir, key)
+    shadow = ensure_shadow(jira_dir, key)
+    links = shadow.setdefault("links", [])
+    if not isinstance(links, list):
+        raise ShadowError(f"shadow links for {key} are not a JSON array")
+    wanted = {"type": link_type, "direction": direction, "key": target}
+    if not any(all(link.get(name) == value for name, value in wanted.items()) for link in shadow_links(shadow)):
+        links.append({**wanted, "state": "working"})
+    shadow["state"] = "working"
+    save_shadow(jira_dir, key, shadow)
+    return shadow
+
+
+
+def remove_link(jira_dir: Path, key: str, link_type: str, target: str, *, direction: str = "outward") -> dict[str, Any]:
+    """Drop a staged (not yet pushed) link. Existing Jira links are not touched."""
+    shadow = ensure_shadow(jira_dir, key)
+    links = shadow_links(shadow)
+    kept = [
+        link
+        for link in links
+        if not (link.get("type") == link_type and link.get("key") == target and link.get("direction") == direction)
+    ]
+    if len(kept) == len(links):
+        raise ShadowError(f"{key}: no staged {link_type} link to {target}")
+    shadow["links"] = kept
+    shadow["state"] = "working"
+    save_shadow(jira_dir, key, shadow)
+    return shadow
+
+
+
+def existing_link(issue: Any, link: dict[str, Any]) -> bool:
+    fields = issue.get("fields") if isinstance(issue, dict) else None
+    remote = fields.get("issuelinks") if isinstance(fields, dict) else None
+    side = f"{link.get('direction', 'outward')}Issue"
+    for item in remote if isinstance(remote, list) else []:
+        if not isinstance(item, dict):
+            continue
+        link_type = item.get("type") if isinstance(item.get("type"), dict) else {}
+        other = item.get(side) if isinstance(item.get(side), dict) else {}
+        if link_type.get("name") == link.get("type") and other.get("key") == link.get("key"):
+            return True
+    return False
+
+
+
+def push_links(jira_dir: Path, key: str, shadow: dict[str, Any], jira_client: JiraClient) -> None:
+    """Add every staged link that Jira doesn't already have, via issue edit."""
+    links = shadow_links(shadow)
+    if not links:
+        return
+    try:
+        issue = jira_client.get_issue(key, fields="*all")
+    except Exception as exc:
+        raise ShadowError(f"{key}: could not read current Jira links: {exc}") from exc
+    if not isinstance(issue, dict) or not isinstance(issue.get("fields"), dict):
+        raise ShadowError(f"{key}: could not read current Jira links")
+    for link in links:
+        if existing_link(issue, link):
+            continue
+        side = f"{link.get('direction', 'outward')}Issue"
+        update = {"issuelinks": [{"add": {"type": {"name": link.get("type")}, side: {"key": link.get("key")}}}]}
+        try:
+            jira_client.issue_update(key, fields={}, update=update, notify_users=False)
+        except Exception as exc:
+            raise ShadowError(f"{key}: could not add link {describe_link(link)}: {exc}") from exc
+
+
 def delete_comment(jira_dir: Path, key: str, comment_id: str) -> dict[str, Any]:
     """Mark an already-synced remote comment for deletion on the next push.
 
@@ -329,9 +432,9 @@ def commit_shadow(jira_dir: Path, key: str) -> dict[str, Any]:
         raise ShadowError(f"work item {key} has no local shadow changes")
     shadow["state"] = "committed"
     shadow["committedAt"] = now()
-    for comment in shadow.get("comments", []):
-        if isinstance(comment, dict) and comment.get("state") == "working":
-            comment["state"] = "committed"
+    for item in [*shadow.get("comments", []), *shadow_links(shadow)]:
+        if isinstance(item, dict) and item.get("state") == "working":
+            item["state"] = "committed"
     save_shadow(jira_dir, key, shadow)
     return shadow
 
@@ -357,6 +460,7 @@ def shadow_status(jira_dir: Path) -> list[dict[str, Any]]:
                 "state": shadow.get("state", "working"),
                 "fields": len(fields) if isinstance(fields, dict) else 0,
                 "comments": len(comments) if isinstance(comments, list) else 0,
+                "links": len(shadow_links(shadow)),
                 "baseUpdated": shadow.get("baseUpdated"),
             }
         )
@@ -409,6 +513,11 @@ def render_diff(jira_dir: Path, key: str) -> str:
             if isinstance(comment, dict):
                 state = comment.get("state", "working")
                 lines.append(f"+ [{state}] {comment.get('body', '')}")
+    links = shadow_links(shadow)
+    if links:
+        lines.append("\nlinks:")
+        for link in links:
+            lines.append(f"+ [{link.get('state', 'working')}] {key} {describe_link(link)}")
     status_change = shadow.get("statusChange", {})
     if isinstance(status_change, dict) and status_change:
         lines.append("\nstatus change:")
@@ -768,7 +877,7 @@ def refresh_local_issue_after_push(
 
 
 COMMENT_SHADOW_KEYS = ("comments", "commentEdits", "commentDeletes")
-FIELD_SHADOW_KEYS = ("fields", "statusChange")
+FIELD_SHADOW_KEYS = ("fields", "statusChange", "links")
 
 
 def shadow_has_field_changes(shadow: dict[str, Any]) -> bool:
@@ -873,6 +982,10 @@ def push_key(
         if progress:
             progress(f"{key}: would push")
         return "pushed"
+
+    # Links go in before any status transition: a closed issue may no longer
+    # be editable, and the common case here is "link as duplicate, then close".
+    push_links(jira_dir, key, shadow, jira_client)
 
     fields = shadow.get("fields", {})
     if isinstance(fields, dict) and fields:
