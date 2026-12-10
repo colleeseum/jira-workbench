@@ -1146,7 +1146,7 @@ def test_item_detail_page_labels_field_is_a_tag_input_not_checkboxes(tmp_path: P
 
     response = client.get("/items/SAT-1")
 
-    labels_section_start = response.text.index('<div class="detail-field-full">')
+    labels_section_start = response.text.index('<label>Labels</label>')
     labels_section = response.text[labels_section_start : labels_section_start + 500]
     assert 'type="checkbox"' not in labels_section
     assert 'name="value"' in labels_section
@@ -1349,23 +1349,26 @@ def test_item_detail_page_shows_children_before_labels(tmp_path: Path) -> None:
 
     response = client.get("/items/SAT-1")
 
-    assert '<label>Children (2)</label>' in response.text
-    assert '<a href="/items/SAT-2">SAT-2</a> First child <span class="child-status">(In Progress)</span>' in response.text
-    assert '<a href="/items/SAT-3">SAT-3</a> Second child <span class="child-status">(Done)</span>' in response.text
-    # "before Labels" -- the Children block's own position in the markup
-    # must come first, not just be present somewhere on the page.
-    children_index = response.text.index('<ul class="detail-children">')
+    assert '<label>Children (2)' in response.text
+    children_index = response.text.index('class="items-table children-table"')
+    children_grid = response.text[children_index:response.text.index('</table>', children_index)]
+    for key, summary, status in [('SAT-2', 'First child', 'In Progress'), ('SAT-3', 'Second child', 'Done')]:
+        assert f'<a href="/items/{key}">{key}</a>' in children_grid
+        assert summary in children_grid
+        assert status in children_grid
+    # The editable Children grid still precedes Labels.
     labels_index = response.text.index("<label>Labels")
     assert children_index < labels_index
 
 
-def test_item_detail_page_omits_children_section_for_a_childless_issue(tmp_path: Path) -> None:
+def test_item_detail_page_offers_child_creation_for_a_childless_issue(tmp_path: Path) -> None:
     client = _synced_client(tmp_path)
 
     response = client.get("/items/SAT-1")
 
-    assert "Children (" not in response.text
-    assert '<ul class="detail-children">' not in response.text
+    assert "Children (0)" in response.text
+    assert '/items/new?project=SAT&amp;epic=SAT-1' in response.text
+    assert 'class="items-table children-table"' not in response.text
 
 
 def test_item_detail_page_shows_issue_links_as_clickable_grid_rows(tmp_path: Path) -> None:
@@ -7269,3 +7272,350 @@ def test_web_shadow_edit_waits_for_concurrent_refresh(tmp_path: Path, monkeypatc
             assert request.result(5).status_code == 303
     assert waited
     assert load_shadow(tmp_path, 'SAT-1')['fields']['summary'] == 'Latest edit'
+
+
+def test_inline_edit_redirect_keeps_list_scroll_support(tmp_path: Path) -> None:
+    client = _synced_client(tmp_path)
+    return_to = "/?project=SAT&swimlane=component&active=1"
+    page = client.get(return_to)
+    assert "jiraWbSubmitField(container.closest('form'))" in page.text
+    assert "jiraWbSubmitField(this.form)" in page.text
+
+    result = client.post(
+        "/items/SAT-1/fields",
+        data={"field": "summary", "value": "Updated summary", "return_to": return_to},
+    )
+
+    assert result.history[0].status_code == 303
+    assert result.url.params["swimlane"] == "component"
+    assert result.url.params["flash"] == "Saved summary"
+    assert "jiraWbRestoreListScroll" in result.text
+
+
+def test_item_detail_page_childless_issue_offers_add_child_without_a_grid(tmp_path: Path) -> None:
+    client = _synced_client(tmp_path)
+
+    response = client.get("/items/SAT-1")
+
+    assert "<label>Children (0)" in response.text
+    assert "children-table" not in response.text
+    assert 'href="/items/new?project=SAT&amp;epic=SAT-1&amp;return_to=%2Fitems%2FSAT-1"' in response.text
+
+
+def _write_parent_with_child(tmp_path: Path, *, parent_type: dict | None = None) -> None:
+    write_json(
+        tmp_path / "components/compA/SAT-1/issue.json",
+        {
+            "key": "SAT-1",
+            "fields": {
+                "summary": "The epic",
+                "issuetype": parent_type or {"name": "Epic"},
+                "status": {"name": "Open"},
+            },
+        },
+    )
+    write_json(
+        tmp_path / "components/compA/SAT-2/issue.json",
+        {
+            "key": "SAT-2",
+            "fields": {
+                "summary": "First child",
+                "issuetype": {"name": "Story"},
+                "status": {"name": "In Progress"},
+                "parent": {"key": "SAT-1"},
+            },
+        },
+    )
+    build_manifest(tmp_path)
+
+
+def test_item_detail_page_children_grid_rows_are_inline_editable_and_return_to_parent(tmp_path: Path) -> None:
+    _write_parent_with_child(tmp_path)
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    response = client.get("/items/SAT-1")
+
+    children_table = response.text[response.text.index('<table class="items-table children-table"') :]
+    children_table = children_table[: children_table.index("</table>")]
+    # Same row editors the Items list uses, posting to the child's own routes.
+    assert 'action="/items/SAT-2/fields"' in children_table
+    assert 'action="/items/SAT-2/status"' in children_table
+    assert '<input type="hidden" name="return_to" value="/items/SAT-1">' in children_table
+    # The shared option templates and pill-select script the rows depend on.
+    assert '<template id="tpl-t0">' in response.text
+    assert "function jiraWbPillPopulate" in response.text
+    assert response.text.count("function jiraWbPillPopulate") == 1
+    assert "jiraWbRestoreListScroll" in response.text
+
+
+def test_children_grid_row_edit_redirects_back_to_parent_detail_page(tmp_path: Path) -> None:
+    _write_parent_with_child(tmp_path)
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    result = client.post(
+        "/items/SAT-2/fields",
+        data={"field": "summary", "value": "Renamed child", "return_to": "/items/SAT-1"},
+    )
+
+    assert result.history[0].status_code == 303
+    assert result.url.path == "/items/SAT-1"
+    assert result.url.params["flash"] == "Saved summary"
+    assert "Renamed child" in result.text
+
+
+def test_item_detail_page_children_grid_is_read_only_for_a_read_only_project(tmp_path: Path) -> None:
+    _write_parent_with_child(tmp_path)
+    write_project_registry(tmp_path, (ProjectSettings(key="SAT", read_only=True),))
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    response = client.get("/items/SAT-1")
+
+    children_table = response.text[response.text.index('<table class="items-table children-table"') :]
+    children_table = children_table[: children_table.index("</table>")]
+    assert "First child" in children_table
+    assert 'action="/items/SAT-2/fields"' not in children_table
+    assert "/items/new?" not in response.text[response.text.index("<label>Children (") :][:400]
+    assert "<script>" not in response.text
+
+
+def test_item_detail_page_omits_children_section_for_a_childless_subtask(tmp_path: Path) -> None:
+    write_json(
+        tmp_path / "components/compA/SAT-5/issue.json",
+        {
+            "key": "SAT-5",
+            "fields": {
+                "summary": "A sub-task",
+                "issuetype": {"name": "Sub-task", "subtask": True},
+                "status": {"name": "Open"},
+            },
+        },
+    )
+    build_manifest(tmp_path)
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    response = client.get("/items/SAT-5")
+
+    assert "Children (" not in response.text
+
+
+def _write_story_with_subtask(tmp_path: Path) -> None:
+    write_json(
+        tmp_path / "components/compA/SAT-10/issue.json",
+        {
+            "key": "SAT-10",
+            "fields": {"summary": "Parent story", "issuetype": {"name": "Story"}, "status": {"name": "To Do"}},
+        },
+    )
+    write_json(
+        tmp_path / "components/compA/SAT-11/issue.json",
+        {
+            "key": "SAT-11",
+            "fields": {
+                "summary": "Its sub-task",
+                "issuetype": {"name": "Sub-task", "subtask": True},
+                "status": {"name": "In Progress"},
+                "assignee": {"displayName": "Alex Doe"},
+                "parent": {"key": "SAT-10"},
+            },
+        },
+    )
+    write_json(
+        tmp_path / "components/compA/SAT-12/issue.json",
+        {
+            "key": "SAT-12",
+            "fields": {"summary": "Unrelated task", "issuetype": {"name": "Task"}, "status": {"name": "To Do"}},
+        },
+    )
+    build_manifest(tmp_path)
+
+
+def test_items_page_lists_subtask_directly_under_its_parent(tmp_path: Path) -> None:
+    _write_story_with_subtask(tmp_path)
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    # Default sort is key descending, which would put SAT-11 between SAT-12 and SAT-10.
+    response = client.get("/")
+
+    order = [response.text.index(f'<a href="/items/{key}">{key}</a>') for key in ("SAT-12", "SAT-10", "SAT-11")]
+    assert order == sorted(order)
+    assert '<tr class="subtask-row">' in response.text
+    # The sub-task type icon already shows the nesting; no extra marker.
+    assert "↳</span><a" not in response.text
+
+
+def test_items_page_subtask_stays_under_parent_across_swimlanes(tmp_path: Path) -> None:
+    _write_story_with_subtask(tmp_path)
+    client = TestClient(create_app(tmp_path, WorkbenchConfig()))
+
+    # Only the sub-task has an assignee: it still follows its unassigned
+    # parent, and no separate "Alex Doe" lane opens for it.
+    response = client.get("/", params={"swimlane": "assignee"})
+
+    assert ">Alex Doe</td>" not in response.text
+    assert response.text.count('class="swimlane-header"') == 1
+    lane_header = response.text.index('class="swimlane-header"')
+    parent_row = response.text.index('<a href="/items/SAT-10">SAT-10</a>')
+    subtask_row = response.text.index('<a href="/items/SAT-11">SAT-11</a>')
+    assert lane_header < parent_row < subtask_row
+
+
+def _scope_list_client(tmp_path: Path) -> TestClient:
+    from jira_workbench.db import recompute_board_membership
+
+    client = _synced_client(tmp_path, _pushable_config())
+    _write_position_board_cache(tmp_path, backlog_keys=["SAT-1"], board_keys=["SAT-2"])
+    cache = read_json(tmp_path / "meta/SAT/boards.json")
+    cache["boards"][0]["predicate"] = {"op": "eq", "field": "project", "value": "SAT"}
+    write_json(tmp_path / "meta/SAT/boards.json", cache)
+    recompute_board_membership(tmp_path)
+    return client
+
+
+def test_items_page_any_scope_shows_scope_pill_per_row(tmp_path: Path) -> None:
+    client = _scope_list_client(tmp_path)
+
+    response = client.get("/", params={"board": "SAT board", "active": ""})
+
+    assert "<th>Scope</th>" in response.text
+    sat1_form = response.text[response.text.index('action="/items/SAT-1/board-scope"') :][:900]
+    assert '<input type="hidden" name="board" value="SAT board">' in sat1_form
+    assert '<input type="hidden" name="target_scope" value="backlog">' in sat1_form
+    assert "<span>Backlog</span>" in sat1_form
+    sat2_form = response.text[response.text.index('action="/items/SAT-2/board-scope"') :][:900]
+    assert '<input type="hidden" name="target_scope" value="active">' in sat2_form
+    # Section headers span the extra column.
+    assert 'colspan="10"' in response.text
+
+
+def test_items_page_hides_scope_pill_when_scope_filtered_or_no_board(tmp_path: Path) -> None:
+    client = _scope_list_client(tmp_path)
+
+    scoped = client.get("/", params={"board": "SAT board", "board_scope": "backlog", "active": ""})
+    no_board = client.get("/", params={"active": ""})
+
+    for response in (scoped, no_board):
+        assert "<th>Scope</th>" not in response.text
+        assert "/board-scope" not in response.text
+
+
+def test_post_item_board_scope_moves_issue_and_returns_to_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+    return_to = "/?board=SAT+board&active="
+
+    result = client.post(
+        "/items/SAT-1/board-scope",
+        data={"project": "SAT", "board": "SAT board", "target_scope": "active", "return_to": return_to},
+    )
+
+    assert result.history[0].status_code == 303
+    assert result.url.params["flash"] == "Moved SAT-1 to Active"
+    assert fake.move_calls == [("board", "rest/agile/1.0/board/32/issue", {"issues": ["SAT-1"]})]
+    assert fake.rank_calls == []
+    board = read_json(tmp_path / "meta/SAT/boards.json")["boards"][0]
+    assert "SAT-1" in board["boardKeys"]
+    assert "SAT-1" not in board["backlogKeys"]
+    # The re-rendered list shows the new scope on the pill.
+    sat1_form = result.text[result.text.index('action="/items/SAT-1/board-scope"') :][:900]
+    assert '<input type="hidden" name="target_scope" value="active">' in sat1_form
+
+
+def test_post_item_board_scope_same_scope_is_a_no_op(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+
+    result = client.post(
+        "/items/SAT-1/board-scope",
+        data={"project": "SAT", "board": "SAT board", "target_scope": "backlog"},
+    )
+
+    assert result.url.params["flash"] == "SAT-1 is already in Backlog"
+    assert fake.move_calls == []
+
+
+def test_post_item_board_scope_rejects_unknown_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+
+    result = client.post(
+        "/items/SAT-1/board-scope",
+        data={"project": "SAT", "board": "SAT board", "target_scope": "sprint"},
+    )
+
+    assert result.url.params["flash_kind"] == "error"
+    assert fake.move_calls == []
+
+
+def test_serve_announces_shutdown_on_ctrl_c_and_stops_background_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import signal
+
+    from jira_workbench import server as server_module
+
+    class FakeSync:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+
+        def start(self) -> None:
+            self.events.append("start")
+
+        def stop(self) -> None:
+            self.events.append("stop")
+
+    def fake_run(self: object, sockets: object = None) -> None:
+        # What uvicorn's own signal handler calls on Ctrl+C, twice.
+        self.handle_exit(signal.SIGINT, None)  # type: ignore[attr-defined]
+        self.handle_exit(signal.SIGINT, None)  # type: ignore[attr-defined]
+        assert self.should_exit and self.force_exit  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(server_module._AnnouncingServer, "run", fake_run)
+    sync = FakeSync()
+
+    server_module.serve(tmp_path, "127.0.0.1", 8765, WorkbenchConfig(), background_sync=sync)
+
+    out = capsys.readouterr().out
+    assert "Serving Jira Workbench at http://127.0.0.1:8765 (Ctrl+C to stop)" in out
+    assert "Shutting down Jira Workbench... (Ctrl+C again to force)" in out
+    assert "Forcing shutdown..." in out
+    assert out.index("Shutting down") < out.index("Stopping background refresh...") < out.index("Jira Workbench stopped.")
+    assert sync.events == ["start", "stop"]
+
+
+
+@pytest.mark.parametrize('name', ["Bob's release", "'+(globalThis.injected=true)+'", '"\\\n</script>'])
+def test_metadata_confirmation_handlers_encode_names_as_javascript_strings(name: str) -> None:
+    from jira_workbench.server import _versions_rows, _boards_rows_with_actions, _labels_rows
+    pages = [
+        (_versions_rows([{'id': '1', 'name': name}], 'SAT'), f'Delete version {name}? This cannot be undone.'),
+        (_boards_rows_with_actions([{'name': name, 'kind': 'local'}], 'SAT'), f'Delete local board {name}?'),
+        (_labels_rows([(name, 1)], 'SAT'), f'Delete label {name} from 1 issue(s) and push them now?'),
+    ]
+    for markup, message in pages:
+        handler = html.unescape(re.search(r'onsubmit="([^"]+)"', markup).group(1))
+        assert handler.startswith('return confirm(') and handler.endswith(')')
+        # JSON string literals form valid JavaScript expressions while keeping
+        # every apostrophe/quote/backslash inside the data rather than code.
+        assert json.loads(handler[len('return confirm('):-1]) == message
+
+
+@pytest.mark.parametrize('submitted_project', ['SAT', 'OTHER'])
+def test_scope_pill_cannot_bypass_read_only_or_issue_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submitted_project: str
+) -> None:
+    client = _scope_list_client(tmp_path)
+    write_project_registry(tmp_path, (ProjectSettings(key='SAT', read_only=True),))
+    monkeypatch.setattr(jira_workbench.service, 'jira_api_client',
+                        lambda config: pytest.fail('unexpected Jira call'))
+    result = client.post('/items/SAT-1/board-scope', data={
+        'project': submitted_project, 'board': 'SAT board', 'target_scope': 'active',
+        'return_to': '//example.invalid',
+    }, follow_redirects=False)
+    assert result.status_code == 303
+    assert result.headers['location'].startswith('/items/SAT-1?')
+    assert 'flash_kind=error' in result.headers['location']

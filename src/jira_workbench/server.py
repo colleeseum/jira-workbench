@@ -6,12 +6,14 @@ import html
 import json
 import os
 import re
+import signal
 import tempfile
 import threading
 import uuid
 from html.parser import HTMLParser
 from pathlib import Path
 from collections.abc import Callable
+from types import FrameType
 from contextvars import ContextVar
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -147,6 +149,7 @@ from .view import (
     text_from_adf,
     version_options,
     sort_items_for_swimlane,
+    group_subtasks_under_parents,
 )
 
 # Only ever used to validate a `key` path parameter (untrusted network input)
@@ -1694,6 +1697,392 @@ def _local_href(value: str | None) -> str | None:
     return value
 
 
+class _ItemRowRenderer:
+    """Builds the Items list's inline-editable row cells for any set of
+    manifest items -- shared by the Items list itself and the Detail page's
+    Children grid, so both offer the exact same per-row editors.
+
+    Every per-field option list (and read-only status, and status'
+    done-category classification) is per-project, not per-row -- fetched
+    once per distinct project actually *rendered* (not the full unfiltered
+    dataset -- see project_scoped_items_for), and cached for any repeat
+    project across the visible rows."""
+
+    # The Items list's own column order -- the Children grid reuses it
+    # verbatim (minus the bulk-select checkbox column) so both tables read
+    # the same way.
+    COLUMN_LABELS = ("", "Key", "Status", "Component", "Summary", "Pr", "Assignee", "Fix version")
+    COLGROUP_WIDTHS = ("36px", "90px", "130px", "130px", "", "44px", "48px", "170px")
+
+    def __init__(self, jira_dir: Path, config: WorkbenchConfig, return_to_url: str) -> None:
+        self.jira_dir = jira_dir
+        self.config = config
+        # Resolution names aren't project-scoped (Jira's Resolution field is
+        # instance-wide, not per-project workflow config, unlike status/
+        # priority) and aren't part of the manifest-item enrichment
+        # _project_scoped_options relies on -- computed once here (not once
+        # per row) straight from the observed_field_options local-scan the
+        # same way status_categories above already is.
+        # A leading "" entry (rendered as "(none)" by
+        # _pill_select_options_template_html's own empty-label fallback) lets
+        # a status transition to Done submit with no resolution, or clear one
+        # already set -- the Detail page's own _status_pill_form_html carries
+        # the same leading "" convention.
+        self.resolution_options = ["", *observed_field_options(jira_dir, "resolution")]
+        # The row-widget forms all POST to /items/{key}/fields or /status,
+        # whose success/error path defaults to redirecting back to the single-
+        # item Detail page -- an edit made from a row here instead needs to
+        # land back on the page that rendered it (the same list view with its
+        # filters/sort/swimlane, or the parent's Detail page for a Children
+        # grid), so every row form carries that URL along as a hidden
+        # "return_to" field for the route to redirect back to instead.
+        self.return_to_url = return_to_url
+        self.extra_hidden = f'<input type="hidden" name="return_to" value="{html.escape(return_to_url)}">'
+        # Which rows have a local shadow (an edit staged but not yet pushed)
+        # -- a cheap directory glob (modified_issue_keys), computed once here
+        # rather than once per row.
+        self.modified_keys = modified_issue_keys(jira_dir)
+        self._options_cache: dict[tuple[str, str], list[str]] = {}
+        self._version_groups_cache: dict[str, list[tuple[str, list[str]]]] = {}
+        self._done_statuses_cache: dict[str, list[str]] = {}
+        self._read_only_cache: dict[str, bool] = {}
+        self._component_field_cache: dict[str, str | None] = {}
+        self._project_items_cache: dict[str, list[dict[str, Any]]] = {}
+        # Every pill-select's option list (Type/Priority/Status/Component/
+        # Assignee/Fix Version -- all six editable fields share this one
+        # widget, see _pill_select_row_trigger_html) is identical for every
+        # row sharing the same field+project -- registered into a shared
+        # <template> (see _pill_select_options_template_html) the first time
+        # a given key is needed, emitted once at the bottom of the page (see
+        # templates_html), and cloned into each row's own menu lazily on
+        # first open (jiraWbPillPopulate) instead of every row shipping its
+        # own full copy regardless of whether it's ever opened. This is the
+        # fix for the Items list's actual page-weight problem: on a real
+        # dataset these fields' repeated option markup was measured at the
+        # large majority of each row's own HTML.
+        self._pill_templates_by_key: dict[str, str] = {}
+        self._pill_templates_html: list[str] = []
+        self.any_editable = False
+
+    def ensure_pill_template(
+        self,
+        key: str,
+        options: list[str],
+        icon_map: dict[str, tuple[str, str]] | None = None,
+        default_icon: tuple[str, str] | None = None,
+        *,
+        empty_icon_html: str | None = None,
+        icon_renderer: Callable[[str], str] | None = None,
+        single: bool = True,
+        groups: list[tuple[str, list[str]]] | None = None,
+        label_map: dict[str, str] | None = None,
+    ) -> str:
+        if key not in self._pill_templates_by_key:
+            template_id = f"t{len(self._pill_templates_by_key)}"
+            self._pill_templates_by_key[key] = template_id
+            self._pill_templates_html.append(
+                _pill_select_options_template_html(
+                    template_id,
+                    options,
+                    icon_map=icon_map,
+                    default_icon=default_icon,
+                    empty_icon_html=empty_icon_html,
+                    icon_renderer=icon_renderer,
+                    single=single,
+                    groups=groups,
+                    label_map=label_map,
+                )
+            )
+        return self._pill_templates_by_key[key]
+
+    def templates_html(self) -> str:
+        return "".join(self._pill_templates_html)
+
+    def component_field_for(self, project: str) -> str | None:
+        if project not in self._component_field_cache:
+            self._component_field_cache[project] = self.config.effective_component_field(project)
+        return self._component_field_cache[project]
+
+    def project_scoped_items_for(self, project: str) -> list[dict[str, Any]]:
+        # A project-scoped SQL fetch (see filtered_manifest_items) instead
+        # of grouping the full unfiltered dataset in Python -- offers every
+        # option that project's synced issues actually have, just without
+        # ever materializing the other projects' items to get there.
+        if project not in self._project_items_cache:
+            self._project_items_cache[project] = filtered_manifest_items(
+                self.jira_dir, self.component_field_for(project), field_filters={"project": [project]}
+            )
+        return self._project_items_cache[project]
+
+    def type_options_for(self, project: str) -> list[str]:
+        key = ("type", project)
+        if key not in self._options_cache:
+            self._options_cache[key] = _project_scoped_options(self.project_scoped_items_for(project), "type")
+        return self._options_cache[key]
+
+    def priority_options_for(self, project: str) -> list[str]:
+        key = ("priority", project)
+        if key not in self._options_cache:
+            self._options_cache[key] = _project_scoped_priority_options(self.project_scoped_items_for(project))
+        return self._options_cache[key]
+
+    def status_options_for(self, project: str) -> list[str]:
+        key = ("status", project)
+        if key not in self._options_cache:
+            self._options_cache[key] = _project_scoped_options(self.project_scoped_items_for(project), "status")
+        return self._options_cache[key]
+
+    def done_statuses_for(self, project: str) -> list[str]:
+        if project not in self._done_statuses_cache:
+            categories = observed_status_category_map(self.jira_dir, project)
+            self._done_statuses_cache[project] = [
+                status for status in self.status_options_for(project) if categories.get(status) == "done"
+            ]
+        return self._done_statuses_cache[project]
+
+    def assignee_options_for(self, project: str) -> list[str]:
+        key = ("assignee", project)
+        if key not in self._options_cache:
+            self._options_cache[key] = [
+                "(unassigned)",
+                *_active_assignee_options(self.jira_dir, self.config, project, self.project_scoped_items_for(project)),
+            ]
+        return self._options_cache[key]
+
+    def component_options_for(self, project: str) -> list[str]:
+        key = ("component", project)
+        if key not in self._options_cache:
+            self._options_cache[key] = _active_component_options(
+                self.jira_dir, project, self.component_field_for(project), self.project_scoped_items_for(project)
+            )
+        return self._options_cache[key]
+
+    def fix_version_groups_for(self, project: str) -> list[tuple[str, list[str]]]:
+        if project not in self._version_groups_cache:
+            observed = {
+                version
+                for scoped_item in self.project_scoped_items_for(project)
+                for version in (scoped_item.get("fixVersions") or [])
+            }
+            self._version_groups_cache[project] = fix_version_groups(self.jira_dir, project, observed)
+        return self._version_groups_cache[project]
+
+    def component_template_options_for(self, project: str) -> list[str]:
+        key = ("componentTemplate", project)
+        if key not in self._options_cache:
+            # A project with no dedicated component_field uses Jira's native
+            # (genuinely multi-valued) "components" field, comma-joined into
+            # one display string per item (e.g. "Cloud, Spark") -- splitting
+            # is required here so each individual component ends up as its
+            # own observed option, not one unmatchable combined string that
+            # would never equal any single template option's value.
+            observed: set[str] = set()
+            for scoped_item in self.project_scoped_items_for(project):
+                observed.update(comma_parts(str(scoped_item.get("component") or "")))
+            observed.discard("_unassigned")
+            # An item can still carry an archived component as its own
+            # current value, and a plain "not in the official list" fallback
+            # used to reinstate exactly that into the dropdown, since an
+            # archived component is deliberately missing from
+            # component_options_for's own official list too.
+            official = self.component_options_for(project)
+            archived = archived_component_names(self.jira_dir, project)
+            known_lower = {value.strip().lower() for value in official}
+            extra = sorted(
+                value for value in observed if value.strip().lower() not in known_lower and value.strip().lower() not in archived
+            )
+            self._options_cache[key] = [*official, *extra]
+        return self._options_cache[key]
+
+    def project_is_read_only(self, project: str) -> bool:
+        return self._read_only_cache.setdefault(project, is_project_read_only(self.jira_dir, project))
+
+    def is_editable(self, item: dict[str, Any]) -> bool:
+        # Non-Jira rows (e.g. a Freshdesk ticket, tagged item["source"] !=
+        # "jira" by all_items) are always read-only in this pass -- no
+        # shadow/push pipeline exists for them yet, same reasoning as a
+        # read-only Jira project, just source-wide instead of
+        # project-scoped. See the "Freshdesk as a second source" plan.
+        project = str(item.get("project") or "")
+        return bool(project) and item.get("source", "jira") == "jira" and not self.project_is_read_only(project)
+
+    def field_cells_html(self, item: dict[str, Any]) -> str:
+        """Every <td> of one row except the leading bulk-select checkbox,
+        in COLUMN_LABELS order."""
+        key = html.escape(str(item.get("key", "")))
+        project = str(item.get("project") or "")
+        item_type = str(item.get("type") or "")
+        item_priority = str(item.get("priority") or "")
+        extra_hidden = self.extra_hidden
+        if self.is_editable(item):
+            self.any_editable = True
+            action = f"/items/{key}/fields"
+            type_cell = _pill_select_row_trigger_html(
+                action,
+                "type",
+                [item_type],
+                self.ensure_pill_template(
+                    f"type::{project}", self.type_options_for(project), TYPE_ICONS_SVG, DEFAULT_TYPE_ICON_SVG
+                ),
+                single=True,
+                pill_icon_html=lambda v: _icon_span(v, TYPE_ICONS_SVG, DEFAULT_TYPE_ICON_SVG),
+                extra_hidden=extra_hidden,
+                compact=True,
+            )
+            priority_cell = _pill_select_row_trigger_html(
+                action,
+                "priority",
+                [item_priority],
+                self.ensure_pill_template(
+                    f"priority::{project}",
+                    self.priority_options_for(project),
+                    PRIORITY_ICONS_SVG,
+                    DEFAULT_TYPE_ICON_SVG,
+                    empty_icon_html=NO_PRIORITY_ICON_HTML,
+                ),
+                single=True,
+                pill_icon_html=lambda v: _icon_span(v, PRIORITY_ICONS_SVG, DEFAULT_TYPE_ICON_SVG),
+                extra_hidden=extra_hidden,
+                compact=True,
+            )
+            status_cell = _status_pill_widget_html(
+                f"/items/{key}/status",
+                self.ensure_pill_template(f"status::{project}", self.status_options_for(project)),
+                str(item.get("status") or ""),
+                self.done_statuses_for(project),
+                self.ensure_pill_template("resolution", self.resolution_options),
+                extra_hidden=extra_hidden,
+            )
+            # "_unassigned" is sync.py's real on-disk sentinel for "no
+            # component" on the item dict itself, not just a display
+            # artifact -- must never leak into an editor as if it were a
+            # real component name (matching the filter checkbox's own
+            # "(unassigned)" convention elsewhere on the Items list).
+            raw_component = str(item.get("component") or "")
+            current_component = "" if raw_component == "_unassigned" else raw_component
+            component_field = self.component_field_for(project)
+            component_single = bool(component_field)
+            component_current = [current_component] if component_single else comma_parts(current_component)
+            component_cell = _pill_select_row_trigger_html(
+                action,
+                component_field or "components",
+                component_current,
+                self.ensure_pill_template(
+                    f"component::{project}", self.component_template_options_for(project), single=component_single
+                ),
+                single=component_single,
+                extra_hidden=extra_hidden,
+            )
+            assignee_name = str(item.get("assignee") or "") or "(unassigned)"
+            assignee_cell = _pill_select_row_trigger_html(
+                action,
+                "assignee",
+                [assignee_name],
+                # The shared template can't show *this* row's real avatar
+                # photo for every other row's own current assignee too --
+                # it always renders initials-only (_avatar_span with no
+                # photo_url); the pill below (per-row, always rendered)
+                # still shows the real photo for the actual current one.
+                # Roster only (project Access members minus
+                # exclude_assignees) -- NOT unioned with every name observed
+                # on synced issues, which re-added ex-members to every row's
+                # menu. A row whose current assignee is off the roster still
+                # shows that person in its own pill; they just aren't
+                # offered as a choice.
+                self.ensure_pill_template(
+                    f"assignee::{project}",
+                    self.assignee_options_for(project),
+                    icon_renderer=lambda value: _avatar_span(value, ""),
+                ),
+                single=True,
+                pill_icon_html=lambda v: _avatar_span(v, str(item.get("assigneeAvatarUrl") or "")),
+                extra_hidden=extra_hidden,
+                compact=True,
+            )
+            fix_version_single = self.config.fix_version_single_select_project(project)
+            fix_version_current = list(item.get("fixVersions") or [])
+            if fix_version_single:
+                fix_version_current = fix_version_current[:1]
+            fix_version_project_groups = self.fix_version_groups_for(project)
+            fix_version_cell = _pill_select_row_trigger_html(
+                action,
+                "fixVersions",
+                fix_version_current,
+                self.ensure_pill_template(
+                    f"fixVersion::{project}",
+                    [name for _, names in fix_version_project_groups for name in names],
+                    single=fix_version_single,
+                    groups=fix_version_project_groups,
+                ),
+                single=fix_version_single,
+                extra_hidden=extra_hidden,
+            )
+            summary_cell = _text_editor_html(
+                action, "summary", str(item.get("summary") or ""), extra_hidden=extra_hidden, preserve_list_scroll=True
+            )
+        else:
+            type_cell = _type_icon_cell(item_type)
+            priority_cell = _priority_icon_cell(item_priority)
+            status_cell = html.escape(str(item.get("status", "")))
+            component_cell = html.escape(display_component(item.get("component")))
+            assignee_name = str(item.get("assignee") or "")
+            assignee_cell = _avatar_span(assignee_name, str(item.get("assigneeAvatarUrl") or ""))
+            fix_version_cell = html.escape(str(item.get("fixVersion", "")))
+            summary_cell = html.escape(str(item.get("summary", "")))
+        modified_badge_html = (
+            ' <span class="modified-badge" title="Locally edited, not yet pushed to Jira">●</span>'
+            if str(item.get("key") or "") in self.modified_keys
+            else ""
+        )
+        return (
+            f'<td class="pill-select-cell">{type_cell}</td>'
+            f'<td><a href="/items/{key}">{key}</a>{modified_badge_html}</td>'
+            f'<td class="pill-select-row-cell">{status_cell}</td>'
+            f'<td class="pill-select-row-cell">{component_cell}</td>'
+            f'<td class="row-field-cell">{summary_cell}</td>'
+            f'<td class="pill-select-cell">{priority_cell}</td>'
+            f'<td class="pill-select-cell">{assignee_cell}</td>'
+            f'<td class="pill-select-row-cell">{fix_version_cell}</td>'
+        )
+
+    @classmethod
+    def colgroup_html(cls, *, leading: tuple[str, ...] = (), trailing: tuple[str, ...] = ()) -> str:
+        cols = "".join(
+            f'<col style="width: {width};">' if width else "<col>"
+            for width in (*leading, *cls.COLGROUP_WIDTHS, *trailing)
+        )
+        return f"<colgroup>{cols}</colgroup>"
+
+
+_BOARD_SCOPE_LABELS = {"active": "Active", "backlog": "Backlog"}
+
+
+def _board_scope_cell_html(renderer: _ItemRowRenderer, item: dict[str, Any], board: str, scope: str) -> str:
+    """One Items-list row's Scope pill for the selected board. Choosing the
+    other value posts to /items/{key}/board-scope, which moves the issue in
+    Jira right away (like dragging between sections), not a staged edit."""
+    label = _BOARD_SCOPE_LABELS.get(scope, scope)
+    if not renderer.is_editable(item):
+        return html.escape(label)
+    key = html.escape(str(item.get("key", "")))
+    project = str(item.get("project") or "")
+    hidden = (
+        f'<input type="hidden" name="project" value="{html.escape(project)}">'
+        f'<input type="hidden" name="board" value="{html.escape(board)}">'
+        f"{renderer.extra_hidden}"
+    )
+    return _pill_select_row_trigger_html(
+        f"/items/{key}/board-scope",
+        None,
+        [scope],
+        renderer.ensure_pill_template("boardScope", list(_BOARD_SCOPE_LABELS), label_map=_BOARD_SCOPE_LABELS),
+        single=True,
+        pill_label=lambda value: _BOARD_SCOPE_LABELS.get(value, value),
+        value_field_name="target_scope",
+        extra_hidden=hidden,
+    )
+
+
 def render_items_page(
     items: list[dict[str, Any]],
     total: int,
@@ -1724,202 +2113,13 @@ def render_items_page(
     swimlane_mode = "none" if board_value == MODIFIED_BOARD_NAME else normalize_swimlane(query.get("swimlane"))
     items = sort_items_for_swimlane(items, swimlane_mode, sort_field=sort_field, reverse=query.get("dir") != "asc")
 
-    # Every per-field option list (and read-only status, and status'
-    # done-category classification) is per-project, not per-row -- fetched
-    # once per distinct project actually *rendered* (not the full
-    # unfiltered dataset -- see project_scoped_items_for below), and cached
-    # for any repeat project across the visible rows.
-    status_categories = observed_status_category_map(jira_dir)
-    # Resolution names aren't project-scoped (Jira's Resolution field is
-    # instance-wide, not per-project workflow config, unlike status/
-    # priority) and aren't part of the manifest-item enrichment
-    # _project_scoped_options relies on -- computed once here (not once per
-    # row) straight from the observed_field_options local-scan the same
-    # way status_categories above already is.
-    # A leading "" entry (rendered as "(none)" by _pill_select_options_template_html's
-    # own empty-label fallback) lets a status transition to Done submit with
-    # no resolution, or clear one already set -- the Detail page's own
-    # _status_pill_form_html carries the same leading "" convention.
-    resolution_options = ["", *observed_field_options(jira_dir, "resolution")]
-    options_cache: dict[tuple[str, str], list[str]] = {}
-    version_groups_cache: dict[str, list[tuple[str, list[str]]]] = {}
-    done_statuses_cache: dict[str, list[str]] = {}
-    read_only_cache: dict[str, bool] = {}
-    component_field_cache: dict[str, str | None] = {}
-    project_items_cache: dict[str, list[dict[str, Any]]] = {}
-
-    def component_field_for(project: str) -> str | None:
-        if project not in component_field_cache:
-            component_field_cache[project] = config.effective_component_field(project)
-        return component_field_cache[project]
-
-    # Every pill-select's option list (Type/Priority/Status/Component/
-    # Assignee/Fix Version -- all six editable fields now share this one
-    # widget, see _pill_select_row_trigger_html) is identical for every row
-    # sharing the same field+project -- registered into a shared <template>
-    # (see _pill_select_options_template_html) the first time a given key
-    # is needed, emitted once at the bottom of the page, and cloned into
-    # each row's own menu lazily on first open (jiraWbPillPopulate) instead
-    # of every row shipping its own full copy regardless of whether it's
-    # ever opened. This is the fix for the Items list's actual page-weight
-    # problem: on a real dataset these fields' repeated option markup was
-    # measured at the large majority of each row's own HTML.
-    pill_templates_by_key: dict[str, str] = {}
-    pill_templates_html: list[str] = []
-
-    def ensure_pill_template(
-        key: str,
-        options: list[str],
-        icon_map: dict[str, tuple[str, str]] | None = None,
-        default_icon: tuple[str, str] | None = None,
-        *,
-        empty_icon_html: str | None = None,
-        icon_renderer: Callable[[str], str] | None = None,
-        single: bool = True,
-        groups: list[tuple[str, list[str]]] | None = None,
-    ) -> str:
-        if key not in pill_templates_by_key:
-            template_id = f"t{len(pill_templates_by_key)}"
-            pill_templates_by_key[key] = template_id
-            pill_templates_html.append(
-                _pill_select_options_template_html(
-                    template_id,
-                    options,
-                    icon_map=icon_map,
-                    default_icon=default_icon,
-                    empty_icon_html=empty_icon_html,
-                    icon_renderer=icon_renderer,
-                    single=single,
-                    groups=groups,
-                )
-            )
-        return pill_templates_by_key[key]
-
-    def project_scoped_items_for(project: str) -> list[dict[str, Any]]:
-        # A project-scoped SQL fetch (see filtered_manifest_items) instead
-        # of grouping the full unfiltered dataset in Python -- offers every
-        # option that project's synced issues actually have (same
-        # guarantee the old base_items grouping gave), just without ever
-        # materializing the other projects' items to get there.
-        if project not in project_items_cache:
-            project_items_cache[project] = filtered_manifest_items(
-                jira_dir, component_field_for(project), field_filters={"project": [project]}
-            )
-        return project_items_cache[project]
-
-    def type_options_for(project: str) -> list[str]:
-        key = ("type", project)
-        if key not in options_cache:
-            options_cache[key] = _project_scoped_options(project_scoped_items_for(project), "type")
-        return options_cache[key]
-
-    def priority_options_for(project: str) -> list[str]:
-        key = ("priority", project)
-        if key not in options_cache:
-            options_cache[key] = _project_scoped_priority_options(project_scoped_items_for(project))
-        return options_cache[key]
-
-    def status_options_for(project: str) -> list[str]:
-        key = ("status", project)
-        if key not in options_cache:
-            options_cache[key] = _project_scoped_options(project_scoped_items_for(project), "status")
-        return options_cache[key]
-
-    def done_statuses_for(project: str) -> list[str]:
-        if project not in done_statuses_cache:
-            done_statuses_cache[project] = [
-                status for status in status_options_for(project) if status_categories.get(status) == "done"
-            ]
-        return done_statuses_cache[project]
-
-    def assignee_options_for(project: str) -> list[str]:
-        key = ("assignee", project)
-        if key not in options_cache:
-            options_cache[key] = [
-                "(unassigned)",
-                *_active_assignee_options(jira_dir, config, project, project_scoped_items_for(project)),
-            ]
-        return options_cache[key]
-
-    def component_options_for(project: str) -> list[str]:
-        key = ("component", project)
-        if key not in options_cache:
-            options_cache[key] = _active_component_options(
-                jira_dir, project, component_field_for(project), project_scoped_items_for(project)
-            )
-        return options_cache[key]
-
-    def _extended_with_observed(official: list[str], observed: set[str]) -> list[str]:
-        # assignee/fixVersion's "official" option source (an explicitly
-        # curated roster / the active-unreleased versions list) can miss a
-        # specific item's own actual current value -- someone no longer on
-        # the active roster, or a version that's since been released --
-        # _icon_select_editor_html/_multi_select_editor_html used to patch
-        # this in per-row ("if current not in options, prepend it"); the
-        # shared template can't do that per-row, so it's done once here
-        # instead, unioned across every item in the project (a strict
-        # superset of anything any one row could have needed to show).
-        known_lower = {value.strip().lower() for value in official}
-        extra = sorted(value for value in observed if value.strip().lower() not in known_lower)
-        return [*official, *extra]
-
-    def fix_version_groups_for(project: str) -> list[tuple[str, list[str]]]:
-        if project not in version_groups_cache:
-            observed = {
-                version
-                for scoped_item in project_scoped_items_for(project)
-                for version in (scoped_item.get("fixVersions") or [])
-            }
-            version_groups_cache[project] = fix_version_groups(jira_dir, project, observed)
-        return version_groups_cache[project]
-
-    def component_template_options_for(project: str) -> list[str]:
-        key = ("componentTemplate", project)
-        if key not in options_cache:
-            # A project with no dedicated component_field uses Jira's native
-            # (genuinely multi-valued) "components" field, comma-joined into
-            # one display string per item (e.g. "Cloud, Spark") -- splitting
-            # is required here so each individual component ends up as its
-            # own observed option, not one unmatchable combined string that
-            # would never equal any single template option's value.
-            observed: set[str] = set()
-            for scoped_item in project_scoped_items_for(project):
-                observed.update(comma_parts(str(scoped_item.get("component") or "")))
-            observed.discard("_unassigned")
-            # Not the generic _extended_with_observed helper -- same reason
-            # fix_version_groups_for inlines its own version of it: an item
-            # can still carry an archived component as its own current
-            # value, and the plain "not in the official list" fallback used
-            # to reinstate exactly that into the dropdown, since an
-            # archived component is deliberately missing from
-            # component_options_for's own official list too.
-            official = component_options_for(project)
-            archived = archived_component_names(jira_dir, project)
-            known_lower = {value.strip().lower() for value in official}
-            extra = sorted(
-                value for value in observed if value.strip().lower() not in known_lower and value.strip().lower() not in archived
-            )
-            options_cache[key] = [*official, *extra]
-        return options_cache[key]
-
-    def project_is_read_only(project: str) -> bool:
-        return read_only_cache.setdefault(project, is_project_read_only(jira_dir, project))
-
-    # The row-widget forms all POST to /items/{key}/fields or /status,
-    # whose success/error path defaults to redirecting back to the single-
-    # item Detail page (right for the Detail page's own forms) -- an edit
-    # made from a *list* row instead needs to land back on this exact list
-    # view (same filters/sort/swimlane), so every row form here carries the
-    # current URL along as a hidden "return_to" field for the route to
-    # redirect back to instead.
+    # Row cells (and every per-project option list behind their inline
+    # editors) come from _ItemRowRenderer, shared with the Detail page's
+    # Children grid. Every row form carries this exact list URL (filters/
+    # sort/swimlane) as return_to, so an inline edit lands back here.
     return_to_url = f"/?{urlencode(query, doseq=True)}"
-    extra_hidden = f'<input type="hidden" name="return_to" value="{html.escape(return_to_url)}">'
-
-    # Which currently-visible rows have a local shadow (an edit staged but
-    # not yet pushed) -- a cheap directory glob (modified_issue_keys),
-    # computed once here rather than once per row, both for the per-row
-    # badge below and for the "Push N modified" button's visibility/count.
-    modified_keys = modified_issue_keys(jira_dir)
+    row_renderer = _ItemRowRenderer(jira_dir, config, return_to_url)
+    modified_keys = row_renderer.modified_keys
 
     # When a specific board is selected with no explicit scope filter (and
     # no swimlane grouping active), the flat list becomes two collapsible
@@ -1990,18 +2190,30 @@ def render_items_page(
     selected_projects_for_create = [value for value in query.get("project", []) if value]
     if len(selected_projects_for_create) == 1:
         new_issue_base_params["project"] = selected_projects_for_create[0]
-    for item in items:
+    # With a real board selected and "(any scope)", each row gets a Scope
+    # pill (Active/Backlog) that moves the issue on that board -- the only
+    # way to see or change an item's scope when swimlanes replace the
+    # Active/Backlog sections, and a click-only alternative to dragging
+    # between sections otherwise.
+    show_scope_column = bool(board_value) and board_value != MODIFIED_BOARD_NAME and not board_scope_value
+    column_count = 1 + len(_ItemRowRenderer.COLUMN_LABELS) + (1 if show_scope_column else 0)
+    # Sub-tasks always sit directly under their parent, regardless of sort,
+    # swimlane, or board section -- applied last, over the final order. A
+    # grouped sub-task takes its parent's lane/section (group_item below),
+    # so it never opens a stray header of its own mid-group.
+    for item, grouped_parent in group_subtasks_under_parents(items):
+        group_item = grouped_parent or item
         if swimlane_mode != "none":
-            lane = swimlane_label(item, swimlane_mode) or ""
+            lane = swimlane_label(group_item, swimlane_mode) or ""
             if lane != current_lane:
                 current_lane = lane
                 rows.append(
                     f'<tr class="swimlane-header" data-lane="{html.escape(lane)}" '
                     'onclick="jiraWbToggleSwimlane(this)">'
-                    f'<td colspan="9">{html.escape(lane)}</td></tr>'
+                    f'<td colspan="{column_count}">{html.escape(lane)}</td></tr>'
                 )
         if sections_mode:
-            section = item_scope(item)
+            section = item_scope(group_item)
             if section != current_section:
                 current_section = section
                 label = "Active" if section == "active" else "Backlog"
@@ -2011,165 +2223,42 @@ def render_items_page(
                 rows.append(
                     f'<tr class="swimlane-header section-header" data-scope="{section}" '
                     'onclick="jiraWbToggleSection(this)" ondragover="jiraWbDragOver(event)" ondrop="jiraWbDrop(event)">'
-                    f'<td colspan="9">{label} '
+                    f'<td colspan="{column_count}">{label} '
                     f'<a href="{section_new_issue_href}" class="new-issue-fab-small" '
                     f'title="Create a new Jira issue in {label}" onclick="event.stopPropagation()">+</a>'
                     "</td></tr>"
                 )
         key = html.escape(str(item.get("key", "")))
         project = str(item.get("project") or "")
-        item_type = str(item.get("type") or "")
-        item_priority = str(item.get("priority") or "")
-        # Non-Jira rows (e.g. a Freshdesk ticket, tagged item["source"] !=
-        # "jira" by all_items) are always read-only in this pass -- no
-        # shadow/push pipeline exists for them yet, same reasoning as a
-        # read-only Jira project, just source-wide instead of
-        # project-scoped. See the "Freshdesk as a second source" plan.
-        if project and item.get("source", "jira") == "jira" and not project_is_read_only(project):
+        if row_renderer.is_editable(item):
             any_editable = True
             bulk_projects.add(project)
             bulk_checkbox_cell = (
                 f'<td><input type="checkbox" name="keys" value="{key}" form="{BULK_EDIT_FORM_ID}" '
                 f'class="bulk-row-checkbox" onchange="jiraWbBulkUpdateCount()"></td>'
             )
-            action = f"/items/{key}/fields"
-            type_cell = _pill_select_row_trigger_html(
-                action,
-                "type",
-                [item_type],
-                ensure_pill_template(f"type::{project}", type_options_for(project), TYPE_ICONS_SVG, DEFAULT_TYPE_ICON_SVG),
-                single=True,
-                pill_icon_html=lambda v: _icon_span(v, TYPE_ICONS_SVG, DEFAULT_TYPE_ICON_SVG),
-                extra_hidden=extra_hidden,
-                compact=True,
-            )
-            priority_cell = _pill_select_row_trigger_html(
-                action,
-                "priority",
-                [item_priority],
-                ensure_pill_template(
-                    f"priority::{project}",
-                    priority_options_for(project),
-                    PRIORITY_ICONS_SVG,
-                    DEFAULT_TYPE_ICON_SVG,
-                    empty_icon_html=NO_PRIORITY_ICON_HTML,
-                ),
-                single=True,
-                pill_icon_html=lambda v: _icon_span(v, PRIORITY_ICONS_SVG, DEFAULT_TYPE_ICON_SVG),
-                extra_hidden=extra_hidden,
-                compact=True,
-            )
-            status_cell = _status_pill_widget_html(
-                f"/items/{key}/status",
-                ensure_pill_template(f"status::{project}", status_options_for(project)),
-                str(item.get("status") or ""),
-                done_statuses_for(project),
-                ensure_pill_template("resolution", resolution_options),
-                extra_hidden=extra_hidden,
-            )
-            # "_unassigned" is sync.py's real on-disk sentinel for "no
-            # component" on the item dict itself, not just a display
-            # artifact -- must never leak into an editor as if it were a
-            # real component name (matching the filter checkbox's own
-            # "(unassigned)" convention elsewhere on this page).
-            raw_component = str(item.get("component") or "")
-            current_component = "" if raw_component == "_unassigned" else raw_component
-            component_field = component_field_for(project)
-            component_single = bool(component_field)
-            component_current = [current_component] if component_single else comma_parts(current_component)
-            component_cell = _pill_select_row_trigger_html(
-                action,
-                component_field or "components",
-                component_current,
-                ensure_pill_template(
-                    f"component::{project}", component_template_options_for(project), single=component_single
-                ),
-                single=component_single,
-                extra_hidden=extra_hidden,
-            )
-            assignee_name = str(item.get("assignee") or "") or "(unassigned)"
-            assignee_cell = _pill_select_row_trigger_html(
-                action,
-                "assignee",
-                [assignee_name],
-                # The shared template can't show *this* row's real avatar
-                # photo for every other row's own current assignee too --
-                # it always renders initials-only (_avatar_span with no
-                # photo_url); the pill below (per-row, always rendered)
-                # still shows the real photo for the actual current one.
-                # Roster only (project Access members minus
-                # exclude_assignees) -- NOT unioned with every name observed
-                # on synced issues, which re-added ex-members to every row's
-                # menu. A row whose current assignee is off the roster still
-                # shows that person in its own pill; they just aren't
-                # offered as a choice.
-                ensure_pill_template(
-                    f"assignee::{project}",
-                    assignee_options_for(project),
-                    icon_renderer=lambda value: _avatar_span(value, ""),
-                ),
-                single=True,
-                pill_icon_html=lambda v: _avatar_span(v, str(item.get("assigneeAvatarUrl") or "")),
-                extra_hidden=extra_hidden,
-                compact=True,
-            )
-            fix_version_single = config.fix_version_single_select_project(project)
-            fix_version_current = list(item.get("fixVersions") or [])
-            if fix_version_single:
-                fix_version_current = fix_version_current[:1]
-            fix_version_project_groups = fix_version_groups_for(project)
-            fix_version_cell = _pill_select_row_trigger_html(
-                action,
-                "fixVersions",
-                fix_version_current,
-                ensure_pill_template(
-                    f"fixVersion::{project}",
-                    [name for _, names in fix_version_project_groups for name in names],
-                    single=fix_version_single,
-                    groups=fix_version_project_groups,
-                ),
-                single=fix_version_single,
-                extra_hidden=extra_hidden,
-            )
-            summary_cell = _text_editor_html(action, "summary", str(item.get("summary") or ""), extra_hidden=extra_hidden)
         else:
             # No bulk-select checkbox either -- a read-only project's rows
             # can never actually be bulk-edited (post_bulk_fields skips
             # them the same way single-row edits already are blocked here),
             # so offering one would just be a checkbox that does nothing.
             bulk_checkbox_cell = "<td></td>"
-            type_cell = _type_icon_cell(item_type)
-            priority_cell = _priority_icon_cell(item_priority)
-            status_cell = html.escape(str(item.get("status", "")))
-            component_cell = html.escape(display_component(item.get("component")))
-            assignee_name = str(item.get("assignee") or "")
-            assignee_cell = _avatar_span(assignee_name, str(item.get("assigneeAvatarUrl") or ""))
-            fix_version_cell = html.escape(str(item.get("fixVersion", "")))
-            summary_cell = html.escape(str(item.get("summary", "")))
+        # A grouped sub-task moves with its parent, so it isn't itself a
+        # drag source for board re-ranking.
         row_drag_attrs = (
             f' data-scope="{item_scope(item)}" data-key="{key}" data-project="{html.escape(project)}" '
             'draggable="true" ondragstart="jiraWbDragStart(event)" '
             'ondragover="jiraWbDragOver(event)" ondrop="jiraWbDrop(event)"'
-            if sections_mode
+            if sections_mode and grouped_parent is None
             else ""
         )
-        modified_badge_html = (
-            ' <span class="modified-badge" title="Locally edited, not yet pushed to Jira">●</span>'
-            if str(item.get("key") or "") in modified_keys
-            else ""
-        )
+        row_class = ' class="subtask-row"' if grouped_parent is not None else ""
+        scope_cell = ""
+        if show_scope_column:
+            scope_cell = f'<td class="pill-select-row-cell">{_board_scope_cell_html(row_renderer, item, board_value, item_scope(item))}</td>'
         rows.append(
-            f"<tr{row_drag_attrs}>"
-            f"{bulk_checkbox_cell}"
-            f'<td class="pill-select-cell">{type_cell}</td>'
-            f'<td><a href="/items/{key}">{key}</a>{modified_badge_html}</td>'
-            f'<td class="pill-select-row-cell">{status_cell}</td>'
-            f'<td class="pill-select-row-cell">{component_cell}</td>'
-            f'<td class="row-field-cell">{summary_cell}</td>'
-            f'<td class="pill-select-cell">{priority_cell}</td>'
-            f'<td class="pill-select-cell">{assignee_cell}</td>'
-            f'<td class="pill-select-row-cell">{fix_version_cell}</td>'
-            "</tr>"
+            f"<tr{row_class}{row_drag_attrs}>{bulk_checkbox_cell}"
+            f"{row_renderer.field_cells_html(item)}{scope_cell}</tr>"
         )
     # Only a real "select all" control when at least one row actually has
     # its own bulk-select checkbox -- an empty header cell (matching every
@@ -2182,8 +2271,10 @@ def render_items_page(
         else "<th></th>"
     )
     headers = select_all_header + "".join(
-        _sort_header(label, query) for label in ("", "Key", "Status", "Component", "Summary", "Pr", "Assignee", "Fix version")
+        _sort_header(label, query) for label in _ItemRowRenderer.COLUMN_LABELS
     )
+    if show_scope_column:
+        headers += "<th>Scope</th>"
     # return_to round-trips back through the New Issue form (a hidden
     # field there, same idea as the row-widgets' own return_to above) so
     # a created issue lands back on this exact list view, not the Detail
@@ -2215,14 +2306,14 @@ def render_items_page(
         bulk_released: set[str] = set()
         bulk_unreleased: set[str] = set()
         for bulk_project in bulk_projects:
-            bulk_status.update(status_options_for(bulk_project))
-            bulk_done.update(done_statuses_for(bulk_project))
-            bulk_priority.update(priority_options_for(bulk_project))
-            bulk_component.update(component_template_options_for(bulk_project))
+            bulk_status.update(row_renderer.status_options_for(bulk_project))
+            bulk_done.update(row_renderer.done_statuses_for(bulk_project))
+            bulk_priority.update(row_renderer.priority_options_for(bulk_project))
+            bulk_component.update(row_renderer.component_template_options_for(bulk_project))
             bulk_assignee.update(
-                value for value in assignee_options_for(bulk_project) if value != "(unassigned)"
+                value for value in row_renderer.assignee_options_for(bulk_project) if value != "(unassigned)"
             )
-            for group_label, group_values in fix_version_groups_for(bulk_project):
+            for group_label, group_values in row_renderer.fix_version_groups_for(bulk_project):
                 (bulk_released if group_label == "Released" else bulk_unreleased).update(group_values)
         bulk_fix_version_groups: list[tuple[str, list[str]]] = []
         if bulk_released:
@@ -2232,7 +2323,7 @@ def render_items_page(
         bulk_edit_bar_html = _bulk_edit_bar_html(
             status_options=sorted(bulk_status),
             done_statuses=sorted(bulk_done),
-            resolution_options=resolution_options,
+            resolution_options=row_renderer.resolution_options,
             priority_options=sorted(bulk_priority, key=lambda name: PRIORITY_RANK.get(name.strip().lower(), len(PRIORITY_RANK))),
             component_options=sorted(bulk_component),
             assignee_options=sorted(bulk_assignee),
@@ -2274,26 +2365,17 @@ def render_items_page(
         </header>
         {bulk_edit_bar_html}
         <table class="items-table" id="items-table" data-board="{html.escape(board_value)}" data-swimlane="{html.escape(swimlane_mode)}">
-          <colgroup>
-            <col style="width: 24px;">
-            <col style="width: 36px;">
-            <col style="width: 90px;">
-            <col style="width: 130px;">
-            <col style="width: 130px;">
-            <col>
-            <col style="width: 44px;">
-            <col style="width: 48px;">
-            <col style="width: 170px;">
-          </colgroup>
+          {_ItemRowRenderer.colgroup_html(leading=("24px",), trailing=("100px",) if show_scope_column else ())}
           <thead><tr>{headers}</tr></thead>
           <tbody>{"".join(rows)}</tbody>
         </table>
         {bottom_fab_html}
-        {"".join(pill_templates_html)}
+        {row_renderer.templates_html()}
         {pill_select_script}
         {bulk_edit_script}
         {swimlane_script}
         {board_sections_script}
+        {ROW_EDIT_SCROLL_SCRIPT}
     """
     return page(
         body,
@@ -2592,6 +2674,10 @@ document.addEventListener('click', function (e) {
 # multi-select in one set of functions.
 PILL_SELECT_SCRIPT = """
 <script>
+function jiraWbSubmitField(form) {
+  if (typeof jiraWbRememberListScroll === 'function') jiraWbRememberListScroll(form);
+  form.submit();
+}
 function jiraWbPillCurrent(container) {
   try { return JSON.parse(container.getAttribute('data-current') || '[]'); } catch (e) { return []; }
 }
@@ -2669,7 +2755,7 @@ function jiraWbPillOptionClick(optionEl) {
   if (hook && window[hook]) {
     window[hook](container, value);
   } else {
-    container.closest('form').submit();
+    jiraWbSubmitField(container.closest('form'));
   }
 }
 function jiraWbPillSetMultiValues(container, values) {
@@ -2696,7 +2782,7 @@ function jiraWbPillMultiToggle(optionEl) {
   var idx = current.indexOf(value);
   var next = idx === -1 ? current.concat([value]) : current.slice(0, idx).concat(current.slice(idx + 1));
   jiraWbPillSetMultiValues(container, next);
-  container.closest('form').submit();
+  jiraWbSubmitField(container.closest('form'));
 }
 function jiraWbPillRemove(removeBtn, value) {
   // A multi-select pill's own "x" -- removeBtn is a <span>, not a real
@@ -2705,7 +2791,7 @@ function jiraWbPillRemove(removeBtn, value) {
   var container = removeBtn.closest('.pill-select');
   var next = jiraWbPillCurrent(container).filter(function (v) { return v !== value; });
   jiraWbPillSetMultiValues(container, next);
-  container.closest('form').submit();
+  jiraWbSubmitField(container.closest('form'));
 }
 document.addEventListener('click', function (e) {
   if (!e.target.closest('.pill-select')) {
@@ -2743,9 +2829,60 @@ function jiraWbStatusSelected(container, value) {
       var pills = resolutionContainer.querySelector('.pill-select-pills');
       if (pills) pills.innerHTML = '<span class="pill-select-empty">(none)</span>';
     }
-    form.submit();
+    jiraWbSubmitField(form);
   }
 }
+</script>
+"""
+
+ROW_EDIT_SCROLL_SCRIPT = """
+<script>
+function jiraWbRememberListScroll(form) {
+  var table = document.getElementById('items-table');
+  if (!table.contains(form)) return;
+  var destination = form.elements.namedItem('return_to');
+  if (!destination) return;
+  var content = document.querySelector('.content');
+  var tableOffset = table.getBoundingClientRect().top - content.getBoundingClientRect().top;
+  try {
+    sessionStorage.setItem('jiraWbRowEditScroll', JSON.stringify({
+      destination: destination.value,
+      top: content.scrollTop,
+      left: content.scrollLeft,
+      tableOffset: content.scrollTop > 0 && tableOffset < content.clientHeight ? tableOffset : null
+    }));
+  } catch (e) {
+    // Saving still works when browser storage is unavailable.
+  }
+}
+document.addEventListener('submit', function (event) {
+  jiraWbRememberListScroll(event.target);
+});
+(function jiraWbRestoreListScroll() {
+  try {
+    var raw = sessionStorage.getItem('jiraWbRowEditScroll');
+    if (!raw) return;
+    sessionStorage.removeItem('jiraWbRowEditScroll');
+    var saved = JSON.parse(raw);
+    var current = new URL(location.href);
+    var destination = new URL(saved.destination, current);
+    if (!current.searchParams.has('flash')) return;
+    current.searchParams.delete('flash');
+    current.searchParams.delete('flash_kind');
+    destination.searchParams.sort();
+    current.searchParams.sort();
+    if (current.href !== destination.href) return;
+    var content = document.querySelector('.content');
+    var table = document.getElementById('items-table');
+    // Keep the same position within the table even if the save banner
+    // changes its vertical position. Above the table, keep the raw offset.
+    var tableTop = content.scrollTop + table.getBoundingClientRect().top - content.getBoundingClientRect().top;
+    content.scrollTop = saved.tableOffset === null ? saved.top : tableTop - saved.tableOffset;
+    content.scrollLeft = saved.left;
+  } catch (e) {
+    // Storage is optional.
+  }
+})();
 </script>
 """
 
@@ -3280,7 +3417,13 @@ def _icon_select_bare_html(
 
 
 def _text_editor_html(
-    action: str, field: str, current: str, *, multiline: bool = False, extra_hidden: str = ""
+    action: str,
+    field: str,
+    current: str,
+    *,
+    multiline: bool = False,
+    extra_hidden: str = "",
+    preserve_list_scroll: bool = False,
 ) -> str:
     # No Save button -- click into the field, edit, click away, it's saved
     # (onblur submits the form), matching Jira's own inline-field-editing
@@ -3294,7 +3437,8 @@ def _text_editor_html(
     # and <textarea> natively -- comparing against it means clicking into a
     # field and back out without changing anything doesn't create a shadow
     # edit (set_field would otherwise mark the issue "changed" for a no-op).
-    on_blur = 'onblur="if(this.value!==this.defaultValue)this.form.submit()"'
+    submit = "jiraWbSubmitField(this.form)" if preserve_list_scroll else "this.form.submit()"
+    on_blur = f'onblur="if(this.value!==this.defaultValue){submit}"'
     if multiline:
         input_html = f'<textarea name="value" rows="6" style="width: 100%;" {on_blur}>{html.escape(current)}</textarea>'
     else:
@@ -3640,6 +3784,93 @@ def _human_friendly_diff_html(jira_dir: Path, config: WorkbenchConfig, key: str)
     return "".join(sections) or "<p>No local changes.</p>"
 
 
+def _children_grid_html(
+    jira_dir: Path,
+    config: WorkbenchConfig,
+    key: str,
+    issue: dict[str, Any],
+    children: list[dict[str, Any]],
+) -> tuple[str, str, bool]:
+    """The Detail page's Children section: the same inline-editable grid
+    the Items list renders (via _ItemRowRenderer), with every row edit
+    returning to this parent's own Detail page, plus a "+" that opens New
+    Issue prefilled with this issue as the parent.
+
+    Returns (section_html, tail_html, any_editable): tail_html carries the
+    shared pill-option <template>s and the scroll-restore script, emitted
+    once at the end of the page; any_editable tells the caller the page
+    needs PILL_SELECT_SCRIPT + STATUS_PILL_SCRIPT."""
+    fields = as_dict(issue.get("fields"))
+    project = issue_project_key(issue)
+    # Jira's hierarchy stops at sub-tasks: nothing can be parented under
+    # one, so neither the section nor its "+" makes sense there.
+    can_have_children = not as_dict(fields.get("issuetype")).get("subtask")
+    if not children and not can_have_children:
+        return "", "", False
+
+    escaped_key = html.escape(key)
+    add_child_html = ""
+    if can_have_children and project and not is_project_read_only(jira_dir, project):
+        # "epic" (not just "parent") so New Issue also prefills component/
+        # fix version/priority/assignee from this issue, the same defaults
+        # the Items list's epic-lane "+" already gives; new_issue_page sets
+        # parent from it too.
+        new_child_href = "/items/new?" + urlencode({"project": project, "epic": key, "return_to": f"/items/{key}"})
+        add_child_html = (
+            f' <a href="{html.escape(new_child_href)}" class="new-issue-fab-small" '
+            f'title="Create a new child issue under {escaped_key}">+</a>'
+        )
+
+    renderer = _ItemRowRenderer(jira_dir, config, f"/items/{key}")
+    rows = []
+    for child in children:
+        child_key = display_name(child.get("key"))
+        child_project = issue_project_key(child)
+        item = next(
+            (
+                candidate
+                for candidate in (renderer.project_scoped_items_for(child_project) if child_project else [])
+                if candidate.get("key") == child_key
+            ),
+            None,
+        )
+        if item is None:
+            # Synced on disk but not (yet) in the SQLite index (the next
+            # sync/`db reindex` fixes that) -- still listed, read-only, from
+            # the raw issue rather than silently dropped.
+            child_fields = as_dict(child.get("fields"))
+            item = {
+                "key": child_key,
+                "project": child_project,
+                "source": "unindexed",
+                "type": display_name(child_fields.get("issuetype")),
+                "priority": display_name(child_fields.get("priority")),
+                "status": display_name(child_fields.get("status")),
+                "summary": display_name(child_fields.get("summary")),
+                "assignee": display_name(child_fields.get("assignee")),
+            }
+        rows.append(f"<tr>{renderer.field_cells_html(item)}</tr>")
+
+    table_html = ""
+    if rows:
+        headers = "".join(f"<th>{html.escape(label)}</th>" for label in _ItemRowRenderer.COLUMN_LABELS)
+        # id="items-table" so ROW_EDIT_SCROLL_SCRIPT keeps the scroll
+        # position across a row edit's redirect back here, exactly as on the
+        # Items list (the Detail page has no other items table).
+        table_html = (
+            '<table class="items-table children-table" id="items-table">'
+            f"{_ItemRowRenderer.colgroup_html()}"
+            f"<thead><tr>{headers}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        )
+    section_html = (
+        f'<div class="detail-field-full"><label>Children ({len(children)}){add_child_html}</label>{table_html}</div>'
+    )
+    # The scroll script (like the templates) only serves the inline editors,
+    # so a fully read-only grid ships no script at all.
+    tail_html = renderer.templates_html() + (ROW_EDIT_SCROLL_SCRIPT if renderer.any_editable else "")
+    return section_html, tail_html, renderer.any_editable
+
+
 def render_item_detail_page(
     jira_dir: Path,
     config: WorkbenchConfig,
@@ -3813,19 +4044,7 @@ def render_item_detail_page(
     # does a whole-tree scan (every synced issue's own issue.json+shadow),
     # same cost the CLI's own hierarchy_section already accepts for this.
     children = child_issues(jira_dir, key)
-    children_html = ""
-    if children:
-        children_rows = "".join(
-            f'<li><a href="/items/{html.escape(display_name(child.get("key")))}">'
-            f'{html.escape(display_name(child.get("key")))}</a> '
-            f'{html.escape(display_name(as_dict(child.get("fields")).get("summary")))} '
-            f'<span class="child-status">({html.escape(display_name(as_dict(child.get("fields")).get("status")))})</span></li>'
-            for child in children
-        )
-        children_html = (
-            f'<div class="detail-field-full"><label>Children ({len(children)})</label>'
-            f'<ul class="detail-children">{children_rows}</ul></div>'
-        )
+    children_html, children_tail_html, children_editable = _children_grid_html(jira_dir, config, key, issue, children)
 
     # Read-only "jump to related item" navigation into Freshdesk -- see the
     # cross-source links plan. Only ever renders a link once
@@ -3927,7 +4146,8 @@ def render_item_detail_page(
     pill_select_script = (
         PILL_SELECT_SCRIPT + STATUS_PILL_SCRIPT
         if (
-            "status" in editable_fields
+            children_editable
+            or "status" in editable_fields
             or component_editable_key in editable_fields
             or "parent" in editable_fields
             or "fixVersions" in editable_fields
@@ -3961,8 +4181,59 @@ def render_item_detail_page(
     {icon_select_script}
     {pill_select_script}
     {push_pending_script}
+    {children_tail_html}
     """
     return page(body, title=f"{key} - Jira Workbench", active_nav="items", form_wrapped=False)
+
+
+_FRESHDESK_PRIORITY_NAMES = {1: "Low", 2: "Medium", 3: "High", 4: "Urgent"}
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Text content of an HTML fragment, with script/style content dropped
+    and block elements turned into line breaks."""
+
+    _SKIP = {"script", "style"}
+    _BLOCK = {"br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIP:
+            self._skip_depth += 1
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP:
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth:
+            self.parts.append(data)
+
+
+def _freshdesk_text_html(html_value: Any, text_value: Any) -> str:
+    """Freshdesk ticket descriptions and conversation bodies are written by
+    requesters outside the organization, so their HTML is untrusted: this
+    page shares an origin with the routes that write to Jira, and rendering
+    it raw is a stored-XSS path. Render it as escaped plain text instead --
+    Freshdesk's own `*_text` field when present, else the HTML reduced to
+    its text -- keeping line breaks but no markup."""
+    text = str(text_value) if text_value else ""
+    if not text and html_value:
+        extractor = _HtmlTextExtractor()
+        extractor.feed(str(html_value))
+        extractor.close()
+        text = re.sub(r"\n{3,}", "\n\n", "".join(extractor.parts)).strip()
+    return f'<div style="white-space: pre-wrap;">{html.escape(text)}</div>'
+
+
 
 
 _FRESHDESK_PRIORITY_NAMES = {1: "Low", 2: "Medium", 3: "High", 4: "Urgent"}
@@ -4678,6 +4949,12 @@ def _components_rows(components: list[dict[str, Any]], project: str, archived_na
     return f'<table class="meta-table"><thead><tr>{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table>'
 
 
+def _confirm_handler(message: str) -> str:
+    # Attribute escaping alone does not escape JavaScript strings: browsers
+    # decode entities before compiling event handlers.
+    return html.escape(f"return confirm({json.dumps(message)})", quote=True)
+
+
 def _versions_rows(versions: list[dict[str, Any]], project: str) -> str:
     head = "<th>Name</th><th>ID</th><th>Released</th><th>Archived</th><th>Actions</th>"
     body_rows = []
@@ -4701,7 +4978,7 @@ def _versions_rows(versions: list[dict[str, Any]], project: str) -> str:
           <button type="submit">Archive</button>
         </form>
         <form method="post" action="/meta/versions/delete" style="display:inline-block"
-          onsubmit="return confirm('Delete version {name}? This cannot be undone.')">
+          onsubmit="{_confirm_handler("Delete version " + str(version.get("name", "")) + "? This cannot be undone.")}">
           {project_field}{identifier_field}
           <button type="submit">Delete</button>
         </form>
@@ -4780,7 +5057,7 @@ def _boards_rows_with_actions(boards: list[dict[str, Any]], project: str) -> str
         if kind == "local":
             delete_form = f"""
             <form method="post" action="/meta/boards/delete" style="display:inline-block"
-              onsubmit="return confirm('Delete local board {html.escape(identifier)}?')">
+              onsubmit="{_confirm_handler("Delete local board " + identifier + "?")}">
               <input type="hidden" name="project" value="{html.escape(project)}">
               <input type="hidden" name="name" value="{html.escape(identifier)}">
               <button type="submit">Delete</button>
@@ -4831,7 +5108,7 @@ def _labels_rows(counts: list[tuple[str, int]], project: str) -> str:
           <button type="submit">Rename</button>
         </form>
         <form method="post" action="/meta/labels/delete" style="display:inline-block"
-          onsubmit="return confirm('Delete label {escaped_label} from {count} issue(s) and push them now?')">
+          onsubmit="{_confirm_handler(f"Delete label {label} from {count} issue(s) and push them now?")}">
           {project_field}{label_field}
           <button type="submit">Delete</button>
         </form>
@@ -6333,6 +6610,32 @@ def create_app(
             return {"ok": False, "error": f"{key} was moved to the {scope_label}, but ranking failed: {exc}"}
         return {"ok": True}
 
+    @app.post("/items/{key}/board-scope", dependencies=[Depends(_require_same_origin)])
+    def post_item_board_scope(
+        key: str, project: str = Form(...), board: str = Form(...),
+        target_scope: str = Form(...), return_to: str = Form(""),
+    ) -> RedirectResponse:
+        if target_scope not in _BOARD_SCOPE_LABELS:
+            return _redirect_after_edit(key, flash=f"unknown scope {target_scope!r}",
+                                        flash_kind="error", return_to=return_to)
+        actual_project = issue_project_key(_require_synced(key)["issue"])
+        if project.strip() and project.strip() != actual_project:
+            return _redirect_after_edit(key, flash=f"{key} belongs to project {actual_project}, not {project}",
+                                        flash_kind="error", return_to=return_to)
+        if is_project_read_only(jira_dir, actual_project):
+            return _redirect_after_edit(key, flash=f"project {actual_project} is read-only",
+                                        flash_kind="error", return_to=return_to)
+        board_entry = _find_board_entry(jira_dir, actual_project, board)
+        current_scope = "backlog" if key in ((board_entry or {}).get("backlogKeys") or []) else "active"
+        if board_entry is not None and current_scope == target_scope:
+            return _redirect_after_edit(key, flash=f"{key} is already in {_BOARD_SCOPE_LABELS[target_scope]}",
+                                        return_to=return_to)
+        result = post_item_board_position(key, board, target_scope, actual_project, "", "")
+        return _redirect_after_edit(
+            key, flash=result.get("error") or f"Moved {key} to {_BOARD_SCOPE_LABELS[target_scope]}",
+            flash_kind="success" if result["ok"] else "error", return_to=return_to,
+        )
+
     @app.post("/items/{key}/comments", dependencies=[Depends(_require_same_origin)])
     def post_item_comment(key: str, body: str = Form(...)) -> RedirectResponse:
         _require_synced(key)
@@ -6899,6 +7202,20 @@ def create_app(
     return app
 
 
+class _AnnouncingServer(uvicorn.Server):
+    """uvicorn's Server, announcing shutdown the moment Ctrl+C (or SIGTERM)
+    arrives. serve() runs uvicorn at log_level="warning", which hides
+    uvicorn's own INFO "Shutting down" line, and graceful shutdown can take
+    a moment while open connections drain."""
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        if not self.should_exit:
+            print("\nShutting down Jira Workbench... (Ctrl+C again to force)", flush=True)
+        elif sig == signal.SIGINT and not self.force_exit:
+            print("Forcing shutdown...", flush=True)
+        super().handle_exit(sig, frame)
+
+
 def serve(
     jira_dir: Path,
     host: str,
@@ -6911,11 +7228,14 @@ def serve(
     app = create_app(
         jira_dir, config if config is not None else WorkbenchConfig(), config_path, background_sync=background_sync
     )
-    print(f"Serving Jira Workbench at http://{host}:{port}")
+    print(f"Serving Jira Workbench at http://{host}:{port} (Ctrl+C to stop)", flush=True)
     if background_sync is not None:
         background_sync.start()
+    server = _AnnouncingServer(uvicorn.Config(app, host=host, port=int(port), log_level="warning"))
     try:
-        uvicorn.run(app, host=host, port=int(port), log_level="warning")
+        server.run()
     finally:
         if background_sync is not None:
+            print("Stopping background refresh...", flush=True)
             background_sync.stop()
+        print("Jira Workbench stopped.", flush=True)

@@ -599,6 +599,84 @@ def swimlane_sort_key(
     return (none_rank, lane.lower(), *sort_tail, issue_key_sort_key(display_name(item.get("key"))))
 
 
+def is_subtask_item(item: dict[str, Any]) -> bool:
+    """Jira's own sub-task flag when the index recorded it; otherwise (a row
+    indexed before the flag existed) the conventional type name, "Sub-task"
+    or "Subtask" in any case."""
+    flag = item.get("isSubtask")
+    if flag is not None:
+        return bool(flag)
+    return re.sub(r"[\s_-]", "", display_name(item.get("type")).lower()) == "subtask"
+
+
+def group_subtasks_under_parents(
+    items: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """`items` reordered so every sub-task directly follows its parent,
+    paired with that parent (None for any row not moved under one).
+
+    Applied after sorting/swimlane ordering: parents keep their sorted
+    position and their sub-tasks keep their own relative sorted order. A
+    sub-task whose parent isn't among `items` (filtered out, or not synced)
+    stays where sorting put it, so it never disappears from the list."""
+    present = {display_name(item.get("key")) for item in items}
+    subtasks_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        parent_key = display_name(item.get("epic"))
+        if parent_key and parent_key in present and is_subtask_item(item):
+            subtasks_by_parent.setdefault(parent_key, []).append(item)
+    grouped_keys = {display_name(sub.get("key")) for subs in subtasks_by_parent.values() for sub in subs}
+    result: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    for item in items:
+        key = display_name(item.get("key"))
+        if key in grouped_keys:
+            continue
+        result.append((item, None))
+        result.extend((sub, item) for sub in subtasks_by_parent.get(key, []))
+    return result
+
+
+# Explicit hex, not bare ANSI color names ("blue", "purple", ...) -- those are
+# ColorType.STANDARD in Rich, meaning the actual rendered color depends on the
+# terminal's own (often themed/remapped) ANSI palette rather than a fixed RGB
+# value. Confirmed live: Rich's "blue" resolves to ColorType.STANDARD number=4,
+# exactly the ANSI slot many dark terminal themes retint toward violet/indigo
+# -- hex values render identically in every terminal regardless of its color
+# scheme, the same way Textual's own chrome (e.g. the footer) already does
+# via its theme system.
+TYPE_ICON_COLORS = {
+    "purple": "#a855f7",
+    "green": "#22c55e",
+    "blue": "#3b82f6",
+    "red": "#ef4444",
+    "cyan": "#06b6d4",
+}
+
+TYPE_ICONS: dict[str, tuple[str, str]] = {
+    "epic": ("◆", TYPE_ICON_COLORS["purple"]),  # diamond
+    "story": ("●", TYPE_ICON_COLORS["green"]),  # circle
+    "task": ("■", TYPE_ICON_COLORS["blue"]),  # square
+    "bug": ("▲", TYPE_ICON_COLORS["red"]),  # triangle
+    "sub-task": ("▪", TYPE_ICON_COLORS["cyan"]),  # small square
+    "subtask": ("▪", TYPE_ICON_COLORS["cyan"]),
+}
+DEFAULT_TYPE_ICON: tuple[str, str] = ("○", "dim")  # white circle; "dim" is a style attribute, not an ANSI color
+
+# Nerd Font v3 codepoints (verified against the project's own glyphnames.json,
+# not guessed from memory -- these are easy to misremember and a wrong
+# codepoint just renders as a broken glyph). Opt-in only; see type_icon().
+NERD_FONT_TYPE_ICONS: dict[str, tuple[str, str]] = {
+    "epic": ("", TYPE_ICON_COLORS["purple"]),  # oct-rocket
+    "story": ("\U000f00c0", TYPE_ICON_COLORS["green"]),  # md-bookmark
+    "task": ("", TYPE_ICON_COLORS["blue"]),  # fa-square_check
+    "bug": ("", TYPE_ICON_COLORS["red"]),  # fa-bug
+    "sub-task": ("\U000f060d", TYPE_ICON_COLORS["cyan"]),  # md-subdirectory_arrow_right
+    "subtask": ("\U000f060d", TYPE_ICON_COLORS["cyan"]),
+}
+DEFAULT_NERD_FONT_TYPE_ICON: tuple[str, str] = ("", "dim")  # oct-dot_fill
+
+
+
 def is_epic_item(item: dict[str, Any]) -> bool:
     return display_name(item.get("type")).strip().lower() == "epic"
 
@@ -920,6 +998,13 @@ def _enrich_indexed_item(
             dev_status_field=dev_status_field,
         )
     indexed = dict(indexed)
+    requested_field = dev_status_field or DEV_STATUS_FIELD_DEFAULT
+    if (indexed.get("devStatusField") or DEV_STATUS_FIELD_DEFAULT) != requested_field:
+        # Older rows used the default field. Recompute only when the caller
+        # requests a different field; ordinary indexed reads stay file-free.
+        issue = load_issue(jira_dir, display_name(indexed.get("key")))
+        indexed["devStatus"] = parse_dev_status_summary(as_dict(issue.get("fields")).get(requested_field))
+        indexed["devStatusField"] = requested_field
     # fixVersion/fixVersions were resolved from the *versions cache as of
     # the last reindex* when this row was written -- a version can be
     # renamed since then without the issue itself changing (versions.json
@@ -1104,6 +1189,7 @@ def compute_issue_fields(
             status_categories = observed_status_category_map(jira_dir)
         category = status_categories.get(result["status"])
     result["statusCategory"] = category
+    result["isSubtask"] = bool(as_dict(issue_type).get("subtask"))
     result["type"] = display_name(issue_type)
     project = issue_project_key(issue)
     result["component"] = hierarchy_component(issue, resolve_component_field(component_field, project)) or display_name(
@@ -1132,7 +1218,8 @@ def compute_issue_fields(
     result["statusCategoryChangeDate"] = display_name(fields.get("statuscategorychangedate"))
     result["issueId"] = issue.get("id")
     result["project"] = project
-    result["devStatus"] = parse_dev_status_summary(fields.get(dev_status_field or DEV_STATUS_FIELD_DEFAULT))
+    result["devStatusField"] = dev_status_field or DEV_STATUS_FIELD_DEFAULT
+    result["devStatus"] = parse_dev_status_summary(fields.get(result["devStatusField"]))
     result["labels"] = [label for label in as_list(fields.get("labels")) if isinstance(label, str)]
     return result
 

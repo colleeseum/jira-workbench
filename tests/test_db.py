@@ -717,3 +717,28 @@ def test_assigned_filter_narrows_rows_but_keeps_shadow_candidates(tmp_path: Path
     assert {row['key'] for row in rows} == {'SAT-1', 'SAT-3'}
     rows = list_items(tmp_path, field_filters={'assignee': ['(assigned)', '(none)']})
     assert {row['key'] for row in rows} == {'SAT-1', 'SAT-2', 'SAT-3', 'SAT-4'}
+
+
+def test_reindex_items_records_jira_subtask_flag(tmp_path: Path) -> None:
+    write_json(
+        tmp_path / "components/compA/SAT-10/issue.json",
+        {"key": "SAT-10", "fields": {"summary": "Story", "issuetype": {"name": "Story", "subtask": False}}},
+    )
+    write_json(
+        tmp_path / "components/compA/SAT-11/issue.json",
+        {
+            "key": "SAT-11",
+            "fields": {
+                "summary": "Step",
+                "issuetype": {"name": "Technical step", "subtask": True},
+                "parent": {"key": "SAT-10"},
+            },
+        },
+    )
+
+    reindex_items(tmp_path)
+
+    items = {item["key"]: item for item in list_items(tmp_path)}
+    assert items["SAT-10"]["isSubtask"] is False
+    assert items["SAT-11"]["isSubtask"] is True
+
