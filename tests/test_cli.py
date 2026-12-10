@@ -94,6 +94,10 @@ def test_sync_requires_project(tmp_path: Path, capsys) -> None:
 
 
 def test_sync_uses_default_jira_dir_when_unset(tmp_path: Path, monkeypatch) -> None:
+    import jira_workbench.config as config_module
+
+    # Keep the default-directory contract without writing the developer's cache.
+    monkeypatch.setattr(config_module, "DEFAULT_JIRA_DIR", tmp_path / "default-jira")
     from jira_workbench.config import DEFAULT_JIRA_DIR
 
     captured_configs = []
