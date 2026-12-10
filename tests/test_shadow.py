@@ -949,7 +949,7 @@ def test_push_resolves_assignee_in_the_issues_project(tmp_path: Path) -> None:
     assert client.update_calls == [('SAT-1', {'assignee': {'accountId': 'target-id'}}, False)]
 
 
-from jira_workbench.shadow import all_draft_keys, create_draft, discard_draft, load_draft  # noqa: E402
+from jira_workbench.shadow import all_draft_keys, create_draft, discard_draft, load_draft, pushed_draft_keys  # noqa: E402
 
 def draft(jira_dir: Path, **fields: Any) -> str:
     return str(create_draft(jira_dir, project="SAT", fields=fields, component_field="customfield_10071")["key"])
@@ -1044,6 +1044,199 @@ def test_discard_refuses_a_draft_that_is_still_another_drafts_parent(tmp_path: P
 
 
 
+class DraftJiraClient(PushJiraClient):
+    """Fake create endpoint: issue_createmeta/myself/issue_create, numbered SAT-1000 upward."""
+
+    def __init__(self, *, failing_summaries: tuple[str, ...] = (), updated: str = "2026-07-22T00:00:00.000+0000") -> None:
+        super().__init__(updated)
+        self.created: list[dict[str, Any]] = []
+        self.failing_summaries = failing_summaries
+
+    def issue_createmeta(self, project: str) -> dict[str, Any]:
+        common = {"summary": {}, "description": {}, "issuetype": {}, "project": {}, "customfield_10071": {}}
+        return {
+            "projects": [
+                {
+                    "key": project,
+                    "issuetypes": [
+                        {"name": "Epic", "fields": {**common}},
+                        {"name": "Story", "fields": {**common, "parent": {}, "priority": {}, "reporter": {}}},
+                    ],
+                }
+            ]
+        }
+
+    def myself(self) -> dict[str, str]:
+        return {"accountId": "me"}
+
+    def issue_create(self, fields: dict[str, Any]) -> dict[str, str]:
+        if fields.get("summary") in self.failing_summaries:
+            raise RuntimeError("Jira said no")
+        self.created.append(fields)
+        key = f"SAT-{999 + len(self.created)}"
+        # What the post-create refresh reads back, as real Jira would return it.
+        self.refreshed_issues[key] = {
+            "key": key,
+            "fields": {
+                "updated": "2026-07-22T00:00:00.000+0000",
+                "summary": fields["summary"],
+                "issuetype": fields["issuetype"],
+                "customfield_10071": {"value": "helm-chart"},
+            },
+        }
+        return {"key": key}
+
+
+
+def test_push_creates_parent_draft_first_and_rewrites_child_parent_to_real_key(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    story = draft(jira_dir, type="Story", summary="Child", component="helm-chart", priority="High")
+    epic = draft(jira_dir, type="Epic", summary="Parent")
+    set_field(jira_dir, story, "parent", epic)  # child drafted before its parent: order comes from the link
+    client = DraftJiraClient()
+
+    result = push_shadows(jira_dir, [], client, progress=None, component_field="customfield_10071")
+
+    assert (result.pushed, result.blocked, result.failed) == (2, 0, 0)
+    assert [fields["summary"] for fields in client.created] == ["Parent", "Child"]
+    epic_fields, story_fields = client.created
+    assert "parent" not in epic_fields
+    assert story_fields["parent"] == {"key": "SAT-1000"}
+    assert story_fields["priority"] == {"name": "High"}
+    assert story_fields["customfield_10071"] == {"value": "helm-chart"}
+    assert story_fields["reporter"] == {"accountId": "me"}
+    assert all_draft_keys(jira_dir) == []
+    assert pushed_draft_keys(jira_dir) == {epic: "SAT-1000", story: "SAT-1001"}
+    assert list(jira_dir.glob("components/*/SAT-1001/issue.json"))
+
+
+
+def test_push_dry_run_validates_drafts_without_creating_anything(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Parent")
+    draft(tmp_path, type="Story", summary="Child", parent=epic)
+    draft(tmp_path, type="Bug", summary="Wrong type")
+    messages: list[str] = []
+    client = DraftJiraClient()
+
+    result = push_shadows(tmp_path, [], client, dry_run=True, progress=messages.append)
+
+    assert client.created == []
+    assert (result.pushed, result.failed) == (2, 1)
+    assert "issue type Bug is not available for project SAT" in result.errors[0]
+    assert all_draft_keys(tmp_path) == ["DRAFT-1", "DRAFT-2", "DRAFT-3"]
+    assert "DRAFT-2: would create SAT Story: Child" in messages
+
+
+
+def test_push_dry_run_reports_fields_deferred_past_the_create_screen(tmp_path: Path) -> None:
+    draft(tmp_path, type="Epic", summary="Epic with extras", priority="High", fixVersion="v1")
+    messages: list[str] = []
+
+    result = push_shadows(tmp_path, [], DraftJiraClient(), dry_run=True, progress=messages.append)
+
+    assert (result.pushed, result.failed) == (1, 0)
+    assert "DRAFT-1: would set fixVersions, priority after create (not on the create screen)" in messages
+
+
+
+def test_push_sets_fields_missing_from_the_create_screen_right_after_create(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    draft(jira_dir, type="Story", summary="Story", priority="High", fixVersion="envctl-gsk 1.0", labels="x")
+    client = DraftJiraClient()
+
+    result = push_shadows(jira_dir, [], client, progress=None)
+
+    assert (result.pushed, result.failed, result.errors) == (1, 0, ())
+    created = client.created[0]
+    assert created["priority"] == {"name": "High"}  # on the Story create screen: sent on create
+    assert "fixVersions" not in created and "labels" not in created
+    assert client.update_calls == [("SAT-1000", {"fixVersions": [{"name": "envctl-gsk 1.0"}], "labels": ["x"]}, False)]
+
+
+
+def test_push_reports_a_failed_post_create_update_without_losing_the_created_issue(tmp_path: Path) -> None:
+    class RejectsUpdate(DraftJiraClient):
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            raise RuntimeError("Version not found")
+
+    jira_dir = synced_jira_dir(tmp_path)
+    draft(jira_dir, type="Story", summary="Story", fixVersion="nope")
+
+    result = push_shadows(jira_dir, [], RejectsUpdate(), progress=None)
+
+    assert result.pushed == 1
+    assert "DRAFT-1: created SAT-1000, but setting fixVersions failed: Version not found" in result.errors[0]
+    assert all_draft_keys(jira_dir) == []
+    assert pushed_draft_keys(jira_dir) == {"DRAFT-1": "SAT-1000"}
+
+
+
+def test_push_still_rejects_a_parent_the_issue_type_cannot_take_on_create(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Parent")
+    draft(tmp_path, type="Epic", summary="Epic under an epic", parent=epic)
+
+    result = push_shadows(tmp_path, [], DraftJiraClient(), dry_run=True, progress=None)
+
+    assert result.failed == 1
+    assert "DRAFT-2: issue type Epic cannot set parent during create" in result.errors[0]
+
+
+
+def test_push_blocks_child_when_its_draft_parent_fails_to_create(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Broken parent")
+    draft(tmp_path, type="Story", summary="Orphan", parent=epic)
+    client = DraftJiraClient(failing_summaries=("Broken parent",))
+
+    result = push_shadows(tmp_path, [], client, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == (0, 1, 1)
+    assert client.created == []
+    assert all_draft_keys(tmp_path) == ["DRAFT-1", "DRAFT-2"]
+
+
+
+def test_push_of_a_child_alone_uses_a_draft_parent_pushed_earlier(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    epic = draft(jira_dir, type="Epic", summary="Parent")
+    story = draft(jira_dir, type="Story", summary="Child", parent=epic)
+    client = DraftJiraClient()
+    push_shadows(jira_dir, [epic], client, progress=None)
+
+    assert load_draft(jira_dir, story)["fields"]["parent"] == "SAT-1000"  # type: ignore[index]
+    result = push_shadows(jira_dir, [story], client, progress=None)
+
+    assert result.pushed == 1
+    assert client.created[1]["parent"] == {"key": "SAT-1000"}
+
+
+
+def test_push_blocks_a_child_whose_draft_parent_is_not_selected(tmp_path: Path) -> None:
+    epic = draft(tmp_path, type="Epic", summary="Parent")
+    story = draft(tmp_path, type="Story", summary="Child", parent=epic)
+
+    result = push_shadows(tmp_path, [story], DraftJiraClient(), progress=None)
+
+    assert (result.pushed, result.blocked) == (0, 1)
+
+
+
+def test_existing_issue_shadow_with_a_draft_parent_follows_the_draft_to_its_real_key(tmp_path: Path) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    epic = draft(jira_dir, type="Epic", summary="New epic")
+    set_field(jira_dir, "SAT-1", "parent", {"key": epic})
+    unchanged_remote = str(load_shadow(jira_dir, "SAT-1")["baseUpdated"])  # type: ignore[index]
+    messages: list[str] = []
+
+    blocked = push_shadows(jira_dir, ["SAT-1"], DraftJiraClient(updated=unchanged_remote), progress=messages.append)
+    assert blocked.blocked == 1
+    assert any("DRAFT-1 is a draft that has not been pushed yet" in m for m in messages)
+
+    client = DraftJiraClient(updated=unchanged_remote)
+    result = push_shadows(jira_dir, [epic, "SAT-1"], client, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == (2, 0, 0)
+    assert client.update_calls[-1][1]["parent"] == {"key": "SAT-1000"}
+
 @pytest.mark.parametrize("parent", ["DRAFT-999", "discarded"])
 def test_draft_parent_edit_requires_existing_draft(tmp_path: Path, parent: str) -> None:
     key = draft(tmp_path, type="Story", summary="Child")
@@ -1089,3 +1282,61 @@ def test_synced_draft_project_issue_uses_shadow_and_allocator_skips_it(tmp_path:
     write_json(tmp_path / "drafts/DRAFT-1.json", {"key": "DRAFT-1", "fields": {"summary": "Unrelated"}})
     set_field(tmp_path, "DRAFT-1", "summary", "Still real")
     assert load_draft(tmp_path, "DRAFT-1")["fields"]["summary"] == "Unrelated"
+
+
+@pytest.mark.parametrize("valid_parent", [True, False])
+def test_dry_run_orders_draft_parent_and_existing_child_without_writing(tmp_path: Path, valid_parent: bool) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    parent = draft(jira_dir, type="Epic" if valid_parent else "Unavailable", summary="Parent")
+    set_field(jira_dir, "SAT-1", "parent", {"key": parent})
+    before = {p.relative_to(jira_dir): p.read_bytes() for p in jira_dir.rglob('*') if p.is_file()}
+    client = DraftJiraClient(updated=str(load_shadow(jira_dir, "SAT-1")["baseUpdated"]))
+
+    result = push_shadows(jira_dir, ["SAT-1", parent], client, dry_run=True, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == ((2, 0, 0) if valid_parent else (0, 1, 1))
+    assert client.created == [] and client.update_calls == []
+    assert before == {p.relative_to(jira_dir): p.read_bytes() for p in jira_dir.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize("failing_parent", [False, True])
+def test_draft_child_waits_for_existing_parent_shadow(tmp_path: Path, failing_parent: bool) -> None:
+    jira_dir = synced_jira_dir(tmp_path)
+    set_field(jira_dir, "SAT-1", "type", "Epic")
+    key = draft(jira_dir, type="Story", summary="Child", parent="SAT-1")
+
+    class PromotionClient(DraftJiraClient):
+        promoted = False
+
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            if key == "SAT-1":
+                if failing_parent:
+                    raise RuntimeError("Promotion refused")
+                self.promoted = True
+            super().update_issue_field(key, fields, notify_users=notify_users)
+
+        def issue_create(self, fields: dict[str, Any]) -> dict[str, str]:
+            assert self.promoted, "child created before parent promotion"
+            return super().issue_create(fields)
+
+    client = PromotionClient(updated=str(load_shadow(jira_dir, "SAT-1")["baseUpdated"]))
+    result = push_shadows(jira_dir, [key, "SAT-1"], client, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == ((0, 1, 1) if failing_parent else (2, 0, 0))
+    assert len(client.created) == (0 if failing_parent else 1)
+
+
+def test_deferred_update_failure_marks_failure_and_retry_does_not_recreate(tmp_path: Path) -> None:
+    class RejectUpdate(DraftJiraClient):
+        def update_issue_field(self, key: str, fields: dict[str, Any], notify_users: bool = True) -> None:
+            raise RuntimeError("Version rejected")
+
+    key = draft(tmp_path, type="Story", summary="Child", fixVersion="missing")
+    client = RejectUpdate()
+    result = push_shadows(tmp_path, [key], client, progress=None)
+    assert result.failed == 1
+    assert result.pushed == 1
+    assert "created SAT-1000" in result.errors[0]
+    assert pushed_draft_keys(tmp_path)[key] == "SAT-1000"
+    push_shadows(tmp_path, [], client, progress=None)
+    assert len(client.created) == 1
