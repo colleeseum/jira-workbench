@@ -783,6 +783,12 @@ def _items_where_clause(
         values = (field_filters or {}).get(field)
         if not values:
             continue
+        if field == "assignee" and any(value.strip().lower() == "(assigned)" for value in values):
+            # Keep only non-empty assignees unless the union also requests
+            # unassigned rows. list_items always includes shadow candidates.
+            if not any(value.strip().lower() == "(none)" for value in values):
+                conditions.append(f"({column} IS NOT NULL AND TRIM({column}) != '')")
+            continue
         placeholders = ", ".join("?" for _ in values)
         conditions.append(f"(LOWER({column}) IN ({placeholders}) OR {column} IS NULL OR {column} = '')")
         params.extend(value.strip().lower() for value in values)

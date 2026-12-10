@@ -273,7 +273,8 @@ jira-wb serve --jira-dir jira --host 127.0.0.1 --port 8765
 
 The web assignee editors use refreshed project members, excluding `exclude_assignees`.
 Former members remain visible on existing assignments and in filters, but are not offered
-for new assignments. Without a refreshed roster, editors fall back to locally observed users.
+for new assignments. The Assignee filter offers `(assigned)` to match anyone with an
+assignee, in both the web and terminal interfaces. Without a refreshed roster, editors fall back to locally observed users.
 
 Then open:
 
