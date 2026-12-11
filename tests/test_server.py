@@ -7636,6 +7636,85 @@ def test_scope_pill_cannot_bypass_read_only_or_issue_project(
     assert 'flash_kind=error' in result.headers['location']
 
 
+class BlockingJiraClient(FakeJiraClient):
+    """SAT-1 is blocked by SAT-2 (a Jira "Blocks" link)."""
+
+    def get_issue(self, issue_id_or_key: str, *args: Any, **kwargs: Any) -> Any:
+        issue = super().get_issue(issue_id_or_key, *args, **kwargs)
+        if issue_id_or_key == "SAT-1":
+            issue["fields"]["issuelinks"] = [
+                {
+                    "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+                    "inwardIssue": {"key": "SAT-2", "fields": {"summary": "Summary for SAT-2"}},
+                }
+            ]
+        return issue
+
+
+def _roadmap_client(tmp_path: Path, *, boards: list[dict[str, Any]] | None = None) -> TestClient:
+    from jira_workbench.db import recompute_board_membership
+
+    sync_project(
+        SyncConfig(project="SAT", component_field="customfield_10071", jira_dir=tmp_path),
+        BlockingJiraClient(),
+        progress=None,
+    )
+    if boards is not None:
+        write_json(tmp_path / "meta/SAT/boards.json", {"project": "SAT", "boards": boards})
+        recompute_board_membership(tmp_path)
+    config = WorkbenchConfig(projects=(ProjectSettings(key="SAT", default=True, component_field="customfield_10071"),))
+    return TestClient(create_app(tmp_path, config))
+
+
+def _roadmap_board(name: str, board_keys: list[str], board_id: int = 32) -> dict[str, Any]:
+    return {
+        "id": board_id,
+        "name": name,
+        "type": "simple",
+        "jql": "project = SAT",
+        "predicate": {"op": "eq", "field": "project", "value": "SAT"},
+        "unsupportedReason": None,
+        "boardKeys": board_keys,
+        "backlogKeys": [],
+    }
+
+
+def test_roadmap_page_orders_by_rank_but_puts_a_blocked_issue_after_its_blocker(tmp_path: Path) -> None:
+    # Rank says SAT-1 first, but SAT-1 is blocked by SAT-2 -- SAT-2 must be #1.
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("SAT board", ["SAT-1", "SAT-2"])])
+
+    response = client.get("/roadmap")
+
+    assert response.status_code == 200
+    text = response.text
+    assert '<a href="/roadmap" class="active">Roadmap</a>' in text
+    assert re.search(r'roadmap-pos">1\.</span>.*?<a href="/items/SAT-2">', text, re.S)
+    assert re.search(r'roadmap-pos">2\.</span>.*?<a href="/items/SAT-1">', text, re.S)
+    assert 'blocked by <a href="/items/SAT-2"' in text
+    # SAT-1's parent SAT-100 isn't synced: shown as a context group header from the
+    # child's own epicSummary.
+    assert "Feature Epic" in text
+    assert "(not on this roadmap)" in text
+
+
+def test_roadmap_page_selects_the_requested_board(tmp_path: Path) -> None:
+    client = _roadmap_client(
+        tmp_path,
+        boards=[_roadmap_board("A board", ["SAT-1"], 1), _roadmap_board("B board", ["SAT-2"], 2)],
+    )
+
+    response = client.get("/roadmap", params={"board": "B board"})
+
+    assert '<option value="2" selected>B board</option>' in response.text
+
+
+def test_roadmap_page_without_cached_boards_explains_how_to_get_them(tmp_path: Path) -> None:
+    client = _roadmap_client(tmp_path)
+
+    response = client.get("/roadmap")
+
+    assert response.status_code == 200
+    assert "jira-wb meta refresh --boards" in response.text
 # ---- Draft issues -----------------------------------------------------------------------------
 
 from jira_workbench.shadow import all_draft_keys, create_draft, load_draft  # noqa: E402
@@ -7821,3 +7900,143 @@ def test_web_push_displays_errors_even_if_failure_count_is_zero(tmp_path: Path, 
     location = client.post("/items/push-all", follow_redirects=False).headers["location"]
     assert "flash_kind=error" in location
     assert "created+SAT-1000" in location
+
+
+def test_roadmap_renders_work_positions_in_strict_order_across_parents() -> None:
+    from jira_workbench.roadmap import build_roadmap
+    from jira_workbench.server import render_roadmap_page
+    from test_roadmap import _item, _board
+
+    items = [_item("SAT-1", parent="E1"), _item("SAT-2", parent="E2"), _item("SAT-3", parent="E1", blocked_by=["SAT-2"])]
+    text = render_roadmap_page([], None,
+                               build_roadmap(items, _board(["SAT-1", "SAT-2", "SAT-3"])), include_done=False)
+    assert re.findall(r'roadmap-pos">(\d+)\.', text) == ["1", "2", "3"]
+    assert text.index('href="/items/SAT-2"') < text.index('href="/items/SAT-3"')
+    assert "E1" in text and "E2" in text
+
+
+def test_roadmap_selects_same_name_boards_by_id(tmp_path: Path) -> None:
+    client = _roadmap_client(tmp_path, boards=[
+        _roadmap_board("Team", ["SAT-1", "SAT-2"], 1),
+        _roadmap_board("Team", ["SAT-2", "SAT-1"], 2),
+    ])
+    text = client.get("/roadmap", params={"board": "2"}).text
+    assert '<option value="1">Team (#1)</option>' in text
+    assert '<option value="2" selected>Team (#2)</option>' in text
+
+
+def test_roadmap_warns_when_rank_cache_is_unavailable(tmp_path: Path) -> None:
+    board = _roadmap_board("Team", [], 1)
+    board["boardKeys"] = None
+    text = _roadmap_client(tmp_path, boards=[board]).get("/roadmap").text
+    assert "rank data is unavailable" in text
+    assert 'href="/items/SAT-1"' in text
+
+
+def test_roadmap_escapes_issue_and_board_content() -> None:
+    from jira_workbench.roadmap import build_roadmap
+    from jira_workbench.server import render_roadmap_page
+    from test_roadmap import _item, _board
+
+    item = _item("SAT-1", parent="SAT-100") | {"summary": '<script>alert("task")</script>', "epicSummary": '<img src=x onerror="bad()">'}
+    board = _board(["SAT-1"]) | {"name": '<script>alert("board")</script>'}
+    item["boards"] = [board["name"]]
+    text = render_roadmap_page([board], "1", build_roadmap([item], board), include_done=False)
+    assert '<script>alert(' not in text
+    assert '<img src=x' not in text
+    assert '&lt;script&gt;' in text
+    assert '&lt;img src=x' in text
+
+
+def test_roadmap_version_picker_filters_multiple_versions_and_preserves_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_roadmap import _item
+
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1", "SAT-2", "SAT-3", "SAT-4"])])
+    items = [_item("SAT-1") | {"project": "SAT", "fixVersions": ["v1"]},
+             _item("SAT-2") | {"project": "SAT", "fixVersions": ["v2"]},
+             _item("SAT-3") | {"project": "SAT", "fixVersions": ["v1", "v2"]},
+             _item("SAT-4") | {"project": "SAT", "fixVersions": ["v3"]}]
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: items)
+    from jira_workbench.metadata import cache_versions
+    cache_versions(tmp_path, "SAT", [{"id": "101", "name": "Future"}, {"id": "102", "name": "Released", "released": True},
+                                     {"id": "103", "name": "v1"}, {"id": "104", "name": "v2"}])
+    cache_versions(tmp_path, "OTHER", [{"id": "201", "name": "Other project only"}])
+    response = client.get("/roadmap", params=[("board", "32"), ("done", "1"), ("fixVersion", "v1"), ("fixVersion", "v2")])
+    assert response.status_code == 200
+    text = response.text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', text, re.S) == ["SAT-1", "SAT-2", "SAT-3"]
+    assert 'name="fixVersion" value="v1" checked' in text
+    assert 'name="fixVersion" value="v2" checked' in text
+    assert 'name="done" value="1" onchange="this.form.submit()" checked' in text
+    assert '<option value="32" selected>' in text
+    assert 'href="/roadmap?board=32&amp;done=1">All versions</a>' in text
+    assert "Future" in text and 'name="fixVersion" value="Released"' not in text
+    assert "Other project only" not in text
+    assert "Versions: v1, v2" in text
+    single = client.get("/roadmap", params={"board": "32", "fixVersion": "v2"}).text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', single, re.S) == ["SAT-2", "SAT-3"]
+
+
+def test_roadmap_unversioned_and_unknown_selection_have_clear_empty_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_roadmap import _item
+
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1", "SAT-2"])])
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: [
+        _item("SAT-1") | {"project": "SAT", "fixVersions": ["v1"]},
+        _item("SAT-2") | {"project": "SAT"},
+    ])
+    text = client.get("/roadmap", params={"fixVersion": "(none)"}).text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', text, re.S) == ["SAT-2"]
+    assert '> No version</label>' in text
+    text = client.get("/roadmap", params={"fixVersion": "not-on-this-board"}).text
+    assert "No open tasks match the selected versions on this board" in text
+    assert 'name="fixVersion" value="not-on-this-board"' not in text
+    assert "Some selected versions are unavailable" in text
+
+
+def test_roadmap_version_names_with_commas_and_html_are_kept_whole_and_escaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_roadmap import _item
+
+    version = 'Release, <img src=x onerror="bad()"> & green'
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1"])])
+    from jira_workbench.metadata import cache_versions
+    cache_versions(tmp_path, "SAT", [{"id": "101", "name": version}])
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: [
+        _item("SAT-1") | {"project": "SAT", "fixVersions": [version]},
+    ])
+    text = client.get("/roadmap", params={"fixVersion": version}).text
+    assert '<img src=x' not in text
+    assert '&lt;img src=x' in text and '&amp; green' in text
+    assert 'value="Release, &lt;img src=x onerror=&quot;bad()&quot;&gt; &amp; green" checked' in text
+    assert 'href="/items/SAT-1"' in text
+
+
+@pytest.mark.parametrize("released,archived", [(True, False), (False, True), (True, True)])
+def test_roadmap_version_picker_excludes_inactive_versions_even_from_issues_and_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: bool, archived: bool,
+) -> None:
+    from jira_workbench.metadata import cache_versions
+    from test_roadmap import _item
+
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team", ["SAT-1", "SAT-2"])])
+    cache_versions(tmp_path, "SAT", [
+        {"id": "101", "name": "Planned", "released": False, "archived": False},
+        {"id": "102", "name": "Inactive", "released": released, "archived": archived},
+    ])
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *a: [
+        _item("SAT-1") | {"project": "SAT", "fixVersions": ["Inactive"]},
+        _item("SAT-2") | {"project": "SAT", "fixVersions": ["Planned", "Unknown"]},
+    ])
+    text = client.get("/roadmap").text
+    assert 'name="fixVersion" value="Planned"' in text
+    assert 'name="fixVersion" value="Inactive"' not in text
+    assert 'name="fixVersion" value="Unknown"' not in text
+
+    text = client.get("/roadmap", params={"fixVersion": "Inactive"}).text
+    assert 'name="fixVersion" value="Inactive"' not in text
+    assert "Some selected versions are unavailable" in text
+    assert 'roadmap-pos">1.' not in text
+
+    text = client.get("/roadmap", params=[("fixVersion", "Inactive"), ("fixVersion", "Planned")]).text
+    assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', text, re.S) == ["SAT-2"]
+    assert 'name="fixVersion" value="Inactive"' not in text

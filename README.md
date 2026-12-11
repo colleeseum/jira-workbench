@@ -11,7 +11,7 @@ Jira Workbench talks to Jira exclusively through the REST API (via `atlassian-py
 - Per-work-item `issue.json`, `comments.json`, `attachments.json`, and `sync.json`
 - Local shadow edits for fields and comments before pushing to Jira
 - Generated `manifest.json` for fast browsing and search
-- Local read-only web UI via `jira-wb serve`
+- Local web UI via `jira-wb serve`, including a lightweight work-order Roadmap
 - Jira project metadata admin commands through `atlassian-python-api`
 
 ## Requirements
@@ -294,6 +294,41 @@ Items list stay directly under their visible parent, including across swimlanes.
 
 With a Jira board selected and Scope set to **(any scope)**, each row has a Scope
 control for Active or Backlog. Changing it moves the issue in Jira immediately.
+
+### Roadmap
+
+The **Roadmap** page (`/roadmap`) is a read-only, lightweight answer to "what
+do I work on next?" for one cached Jira board. It is not Jira's timeline
+roadmap. It shows:
+
+- The board's open issues in Jira rank order, Active section before Backlog.
+  This is the same order as the Items list's board sections.
+- Each issue placed after any open issue on the board that blocks it, from
+  Jira "Blocks" links. Blockers that aren't on the board are listed on the row
+  but don't move it. Issues caught in a blocking cycle keep their rank order
+  and are flagged.
+- One numbered list of non-epic tasks, read from top to bottom in work order.
+  Epic and parent context appears above each task, so tasks from different
+  epics can interleave without moving a task ahead of its blocker. Parents
+  outside the board appear dimmed. Epics provide context rather than numbered work.
+
+Select one or more **Versions** to plan work for those fix versions; tasks
+assigned to any selected version are included once, even when they have several
+fix versions. **All versions** clears the selection, and **No version** shows
+unassigned work. Parent context and open blockers outside the selected versions
+remain visible, while numbered tasks stay within the version selection. Version
+choices include only unreleased, unarchived versions from the selected board's
+cached project metadata. Released, archived, and unknown versions are excluded,
+even if they appear on cached issues or in an old page URL. Changing Board or Show done preserves
+your version selection.
+
+Pick the board from the page (it defaults to `[view].board`). Boards with the
+same name show their Jira IDs so each remains selectable. Missing rank data or
+unsupported board filters are indicated on the page. Tick **Show
+done** to include finished issues. The rank comes from the cached board data,
+so run `jira-wb meta refresh --boards` to pick up re-ranking done in Jira.
+Blocker links are read at sync time. A cache synced before this feature
+existed shows no blockers until the next `jira-wb sync` or `jira-wb db reindex`.
 
 To keep the cache fresh while the server runs, add `--watch` (or set
 `watch = true` under `[serve]`):

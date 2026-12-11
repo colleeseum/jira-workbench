@@ -340,6 +340,7 @@ _EXTRA_KEYS = (
     "statusCategoryChangeDate",
     "issueId",
     "isSubtask",
+    "blockedBy",
 )
 
 
@@ -780,6 +781,9 @@ def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         "statusCategoryChangeDate": extra.get("statusCategoryChangeDate", ""),
         "issueId": extra.get("issueId"),
         "isSubtask": extra.get("isSubtask"),
+        # Absent from rows indexed before this field existed -- empty until
+        # the next sync or `jira-wb db reindex`.
+        "blockedBy": extra.get("blockedBy", []),
     }
 
 

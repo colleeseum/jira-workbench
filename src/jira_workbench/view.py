@@ -1221,6 +1221,7 @@ def compute_issue_fields(
     result["devStatusField"] = dev_status_field or DEV_STATUS_FIELD_DEFAULT
     result["devStatus"] = parse_dev_status_summary(fields.get(result["devStatusField"]))
     result["labels"] = [label for label in as_list(fields.get("labels")) if isinstance(label, str)]
+    result["blockedBy"] = blocked_by_keys(fields)
     return result
 
 
@@ -1983,6 +1984,27 @@ def format_field_rows(rows: list[tuple[str, str]]) -> list[str]:
         right = cells[index + 1] if index + 1 < len(cells) else ""
         lines.append(f"{left:<{left_width}}  {right}".rstrip())
     return lines
+
+
+def blocked_by_keys(fields: dict[str, Any]) -> list[str]:
+    """Keys of the issues that block this one -- the inward side of a
+    "Blocks" issue link (Jira's built-in type: inward phrase "is blocked
+    by"). Matched on the link type's name or its inward phrase, so a
+    renamed-but-equivalent type still counts. Order follows Jira's own
+    link order; duplicates are dropped."""
+    keys: list[str] = []
+    for link in as_list(fields.get("issuelinks")):
+        if not isinstance(link, dict) or "inwardIssue" not in link:
+            continue
+        link_type = as_dict(link.get("type"))
+        name = display_name(link_type.get("name")).strip().lower()
+        inward = display_name(link_type.get("inward")).strip().lower()
+        if name != "blocks" and inward != "is blocked by":
+            continue
+        key = display_name(as_dict(link.get("inwardIssue")).get("key")).strip()
+        if key and key not in keys:
+            keys.append(key)
+    return keys
 
 
 def issue_link_groups(issue: dict[str, Any]) -> list[tuple[str, list[str]]]:
