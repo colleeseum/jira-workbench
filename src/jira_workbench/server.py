@@ -5602,7 +5602,7 @@ def render_roadmap_page(
         for entry in boards
     )
     selected_versions = selected_versions or []
-    choices = sorted(set(version_choices or []) | set(selected_versions), key=str.casefold)
+    choices = sorted(set(version_choices or []), key=str.casefold)
     selected_names = {name.casefold() for name in selected_versions}
     version_checks = "".join(
         f'<label><input type="checkbox" name="fixVersion" value="{html.escape(name)}"'
@@ -7430,20 +7430,30 @@ def create_app(
         except ViewError as exc:
             return render_roadmap_page(jira_boards, selected, None, include_done=include_done, message=str(exc))
         board_items = board_rank_order(items, board_entry)
-        version_choices = {name for item in board_items for name in item_versions(item)}
+        version_choices: set[str] = set()
         if any(not item_versions(item) for item in board_items):
             version_choices.add(VIRTUAL_NONE)
         projects = {display_name(item.get("project")) for item in board_items if item.get("project")}
         for project in projects:
-            version_choices.update(name for name in version_options(jira_dir, project=project, include_released=True)
+            version_choices.update(name for name in version_options(jira_dir, project=project)
                                    if name != VIRTUAL_NONE)
+        available = {name.casefold() for name in version_choices}
+        eligible_selection = [name for name in selected_versions if name.casefold() in available]
+        unavailable_selection = [name for name in selected_versions if name.casefold() not in available]
         warning = None
         if board_entry.get("boardKeys") is None or board_entry.get("backlogKeys") is None:
             warning = "Some board rank data is unavailable; unranked tasks use issue-key order. Refresh the cached boards."
         if not board_entry.get("predicate"):
             warning = "This board filter cannot be evaluated locally; only explicitly cached board issues are shown."
+        if unavailable_selection:
+            selection_warning = "Some selected versions are unavailable; choose unreleased, unarchived versions or All versions."
+            warning = f"{warning} {selection_warning}" if warning else selection_warning
+        roadmap = (
+            Roadmap(roots=[], count=0) if selected_versions and not eligible_selection
+            else build_roadmap(items, board_entry, include_done=include_done, versions=eligible_selection)
+        )
         return render_roadmap_page(
-            jira_boards, selected, build_roadmap(items, board_entry, include_done=include_done, versions=selected_versions),
+            jira_boards, selected, roadmap,
             include_done=include_done, warning=warning,
             version_choices=sorted(version_choices, key=str.casefold), selected_versions=selected_versions,
         )

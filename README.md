@@ -317,8 +317,9 @@ assigned to any selected version are included once, even when they have several
 fix versions. **All versions** clears the selection, and **No version** shows
 unassigned work. Parent context and open blockers outside the selected versions
 remain visible, while numbered tasks stay within the version selection. Version
-choices use the selected board's cached project versions and observed issue
-versions, including released versions. Changing Board or Show done preserves
+choices include only unreleased, unarchived versions from the selected board's
+cached project metadata. Released, archived, and unknown versions are excluded,
+even if they appear on cached issues or in an old page URL. Changing Board or Show done preserves
 your version selection.
 
 Pick the board from the page (it defaults to `[view].board`). Boards with the
