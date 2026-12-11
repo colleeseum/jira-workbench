@@ -1449,8 +1449,15 @@ def _record_pushed_draft(jira_dir: Path, draft_key: str, real_key: str) -> None:
 _DRAFT_DESCRIPTION_KEY = re.compile(r"(?<![\w-])DRAFT-\d+(?![\w-])")
 
 
-def _resolve_draft_description(description: str, mapping: dict[str, str]) -> str:
-    return _DRAFT_DESCRIPTION_KEY.sub(lambda match: mapping.get(match[0], match[0]), description)
+def _resolve_draft_description(jira_dir: Path, description: str, mapping: dict[str, str]) -> str:
+    return _DRAFT_DESCRIPTION_KEY.sub(
+        lambda match: mapping.get(match[0], match[0]) if is_draft_key(match[0], jira_dir) else match[0],
+        description,
+    )
+
+
+def _draft_description_references(jira_dir: Path, description: str) -> set[str]:
+    return {key for key in _DRAFT_DESCRIPTION_KEY.findall(description) if is_draft_key(key, jira_dir)}
 
 
 def _pending_draft_descriptions(jira_dir: Path) -> dict[str, Any]:
@@ -1459,6 +1466,18 @@ def _pending_draft_descriptions(jira_dir: Path) -> dict[str, Any]:
     if not isinstance(pending, dict):
         raise ShadowError("pending draft descriptions file is not a JSON object")
     return pending
+
+
+def pending_description_corrections(jira_dir: Path) -> list[dict[str, Any]]:
+    """Queued corrections and their current targets, including unsynced creations."""
+    mapping = pushed_draft_keys(jira_dir)
+    return [
+        {
+            **entry, "key": key,
+            "resolvedDescription": _resolve_draft_description(jira_dir, entry["description"], mapping),
+        }
+        for key, entry in sorted(_pending_draft_descriptions(jira_dir).items(), key=lambda pair: issue_key_sort_key(pair[0]))
+    ]
 
 
 def _push_draft_descriptions(
@@ -1480,8 +1499,8 @@ def _push_draft_descriptions(
         if key not in selected and entry["draftKey"] not in selected:
             continue
         original = entry["description"]
-        resolved = _resolve_draft_description(original, mapping)
-        unresolved = sorted(set(_DRAFT_DESCRIPTION_KEY.findall(resolved)))
+        resolved = _resolve_draft_description(jira_dir, original, mapping)
+        unresolved = sorted(_draft_description_references(jira_dir, resolved))
         if is_project_read_only(jira_dir, entry["project"]):
             blocked += 1
             if progress:
@@ -1497,11 +1516,22 @@ def _push_draft_descriptions(
             if resolved != original:
                 remote = jira_client.get_issue(key, fields="*all")
                 current = remote["fields"].get("description")
-                if current not in (original, resolved):
+                expected = [original, resolved]
+                attempted = entry.get("attemptedDescription")
+                if isinstance(attempted, str):
+                    expected.append(attempted)
+                if current not in expected:
                     raise ShadowError("description changed in Jira; pending replacement was not applied")
                 if current != resolved:
+                    # Save the exact payload before sending: a connection error
+                    # can hide a successful partial replacement, and more draft
+                    # mappings may become available before the next retry.
+                    entry["description"] = current
+                    entry["attemptedDescription"] = resolved
+                    write_json(drafts_dir(jira_dir) / "_descriptions.json", pending)
                     jira_client.update_issue_field(key, {"description": resolved}, notify_users=False)
                 entry["description"] = resolved
+                entry.pop("attemptedDescription", None)
             if unresolved:
                 blocked += 1
                 if progress:
@@ -1543,7 +1573,7 @@ def _rewrite_draft_references(jira_dir: Path, draft_key: str, real_key: str) -> 
                 changed = True
             description = draft["fields"].get("description")
             if isinstance(description, str):
-                resolved = _resolve_draft_description(description, {draft_key: real_key})
+                resolved = _resolve_draft_description(jira_dir, description, {draft_key: real_key})
                 if resolved != description:
                     draft["fields"]["description"] = resolved
                     changed = True
@@ -1558,7 +1588,7 @@ def _rewrite_draft_references(jira_dir: Path, draft_key: str, real_key: str) -> 
                 changed = True
             description = shadow.get("fields", {}).get("description")
             if isinstance(description, str):
-                resolved = _resolve_draft_description(description, {draft_key: real_key})
+                resolved = _resolve_draft_description(jira_dir, description, {draft_key: real_key})
                 if resolved != description:
                     shadow["fields"]["description"] = resolved
                     changed = True
@@ -1739,7 +1769,7 @@ def push_drafts(
             description = draft.get("fields", {}).get("description")
             if isinstance(description, str):
                 draft["fields"]["description"] = _resolve_draft_description(
-                    description, pushed_draft_keys(jira_dir),
+                    jira_dir, description, pushed_draft_keys(jira_dir),
                 )
             create_fields, deferred = _draft_create_fields(
                 jira_dir,
@@ -1771,7 +1801,7 @@ def push_drafts(
         created[key] = real_key
         _record_pushed_draft(jira_dir, key, real_key)
         description = create_fields.get("description")
-        if isinstance(description, str) and _DRAFT_DESCRIPTION_KEY.search(description):
+        if isinstance(description, str) and _draft_description_references(jira_dir, description):
             pending = _pending_draft_descriptions(jira_dir)
             pending[real_key] = {
                 "draftKey": key, "project": project, "description": description,

@@ -10,7 +10,7 @@ from jira_workbench.shadow import (
     set_field,
 )
 from test_shadow import DraftJiraClient, draft, synced_jira_dir
-from jira_workbench.sync import read_json
+from jira_workbench.sync import read_json, write_json
 
 
 def _pending_draft_descriptions(cache):
@@ -217,3 +217,47 @@ def test_pending_description_respects_project_read_only(tmp_path: Path):
     assert (result.pushed, result.blocked) == (0, 1)
     assert client.update_calls == []
     assert _pending_draft_descriptions(tmp_path)
+
+
+@pytest.mark.parametrize("remote_edit", [False, True])
+def test_ambiguous_partial_update_can_retry_after_more_drafts_are_created(tmp_path: Path, remote_edit: bool):
+    first = draft(tmp_path, type="Story", summary="First", description="DRAFT-1 DRAFT-2")
+    second = draft(tmp_path, type="Story", summary="Second")
+    client = DescriptionClient()
+    client.ambiguous_description = True
+    initial = push_shadows(tmp_path, [first], client, progress=None)
+    assert initial.failed == 1
+    assert client.refreshed_issues["SAT-1000"]["fields"]["description"] == "SAT-1000 DRAFT-2"
+    client.ambiguous_description = False
+    if remote_edit:
+        client.refreshed_issues["SAT-1000"]["fields"]["description"] = "Changed by someone else"
+    push_shadows(tmp_path, [second], client, progress=None)
+    result = push_shadows(tmp_path, ["SAT-1000"], client, progress=None)
+    if remote_edit:
+        assert result.failed == 1
+        assert "description changed in Jira" in result.errors[0]
+        assert client.refreshed_issues["SAT-1000"]["fields"]["description"] == "Changed by someone else"
+        assert len(client.update_calls) == 1
+    else:
+        assert (result.pushed, result.failed, result.blocked) == (1, 0, 0)
+        assert client.refreshed_issues["SAT-1000"]["fields"]["description"] == "SAT-1000 SAT-1001"
+        assert not _pending_draft_descriptions(tmp_path)
+    assert len(client.created) == 2
+
+
+@pytest.mark.parametrize("historical_mapping", [False, True])
+def test_description_link_to_synced_draft_project_issue_is_not_pending(tmp_path: Path, historical_mapping: bool):
+    write_json(tmp_path / "components/_unassigned/DRAFT-1/issue.json", {
+        "key": "DRAFT-1", "fields": {"summary": "Real issue", "project": {"key": "DRAFT"}},
+    })
+    if historical_mapping:
+        write_json(tmp_path / "drafts/_pushed.json", {"DRAFT-1": "SAT-900"})
+    key = draft(tmp_path, type="Story", summary="Local draft", description="See /browse/DRAFT-1")
+    assert key == "DRAFT-2"
+    client = DescriptionClient()
+    result = push_shadows(tmp_path, [key], client, progress=None)
+    assert (result.pushed, result.failed, result.blocked) == (1, 0, 0)
+    assert client.created[0]["description"] == "See /browse/DRAFT-1"
+    assert client.update_calls == []
+    assert not _pending_draft_descriptions(tmp_path)
+    assert push_shadows(tmp_path, [], client, progress=None).blocked == 0
