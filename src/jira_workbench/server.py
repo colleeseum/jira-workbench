@@ -92,6 +92,7 @@ from .shadow import (
     issue_path,
     load_draft,
     load_shadow,
+    pending_description_corrections,
     push_shadows,
     refresh_local_issue_after_push,
     remove_local_comment,
@@ -2357,13 +2358,16 @@ def render_items_page(
     # you're about to push, only that you're about to push *something*.
     push_all_button_html = ""
     draft_count = len(all_draft_keys(jira_dir))
-    if modified_keys or draft_count:
+    correction_count = len(pending_description_corrections(jira_dir))
+    if modified_keys or draft_count or correction_count:
         review_href = f"/items/push-review?{urlencode({'return_to': return_to_url})}"
         parts = []
         if modified_keys:
             parts.append(f"{len(modified_keys)} modified")
         if draft_count:
             parts.append(f"{draft_count} draft{'s' if draft_count != 1 else ''}")
+        if correction_count:
+            parts.append(f"{correction_count} description correction{'s' if correction_count != 1 else ''}")
         push_all_button_html = (
             f'<a href="{review_href}" class="btn btn-primary" style="text-decoration: none;" '
             f'title="Review every locally modified issue and draft before pushing">'
@@ -4881,6 +4885,25 @@ _DRAFT_REVIEW_FIELDS = (
 )
 
 
+def _description_correction_review_html(correction: dict[str, Any]) -> str:
+    rows = []
+    for field, label in (
+        ("description", "Last confirmed description"),
+        ("attemptedDescription", "Last attempted description"),
+        ("resolvedDescription", "Description to send"),
+    ):
+        if field in correction:
+            rows.append(
+                f"<tr><th>{label}</th><td><pre>{html.escape(str(correction[field]))}</pre></td></tr>"
+            )
+    key = html.escape(str(correction["key"]))
+    return (
+        f'<details class="local-diff" open><summary>{key}: Pending description correction</summary>'
+        '<p>This issue is already created. Push retries its description correction.</p>'
+        f'<table class="draft-fields">{"".join(rows)}</table></details>'
+    )
+
+
 def _draft_review_html(draft: dict[str, Any], return_to: str) -> str:
     """A draft on the push-review page: every field is new, so it's a plain
     field list rather than a before/after diff, plus a Discard button."""
@@ -6593,7 +6616,10 @@ def create_app(
             draft = load_draft(jira_dir, key)
             if draft is not None:
                 sections.append(_draft_review_html(draft, return_to_value))
-        total = len(keys) + len(draft_keys)
+        corrections = pending_description_corrections(jira_dir)
+        for correction in corrections:
+            sections.append(_description_correction_review_html(correction))
+        total = len(set(keys) | set(draft_keys) | {entry["key"] for entry in corrections})
         push_form = ""
         if total:
             push_form = f"""
@@ -6611,11 +6637,15 @@ def create_app(
             if draft_keys
             else ""
         )
+        correction_note = (
+            f" {len(corrections)} pending description correction(s) will be retried."
+            if corrections else ""
+        )
         body = f"""
         <header>
           <p><a href="{html.escape(return_to_value)}">Back to items</a></p>
           <h1>Review changes before pushing</h1>
-          <p>{len(keys)} locally modified issue(s) will be pushed to Jira.{draft_note}</p>
+          <p>{len(keys)} locally modified issue(s) will be pushed to Jira.{draft_note}{correction_note}</p>
           {flash_html}
         </header>
         {"".join(sections) or "<p>Nothing to push.</p>"}
@@ -7033,6 +7063,9 @@ def create_app(
             draft = load_draft(jira_dir, key)
             if draft is not None and draft.get("project"):
                 keys_by_project.setdefault(str(draft["project"]), []).append(key)
+
+        for correction in pending_description_corrections(jira_dir):
+            keys_by_project.setdefault(correction["project"], []).append(correction["key"])
 
         if not keys_by_project:
             return redirect("Nothing to push", "success")
