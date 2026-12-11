@@ -769,6 +769,10 @@ def push_dependencies(jira_dir: Path, keys: list[str]) -> dict[str, set[str]]:
         parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
         if parent_key in selected and parent_key != key:
             dependencies[key].add(parent_key)
+        if not is_draft_key(key, jira_dir):
+            description = shadow.get("fields", {}).get("description")
+            if isinstance(description, str):
+                dependencies[key].update(_draft_description_references(jira_dir, description) & selected)
     return dependencies
 
 
@@ -925,6 +929,7 @@ def push_key(
     progress: Progress | None = print,
     component_field: str = "components",
     index_component_fields: ComponentFields = None,
+    validated_drafts: set[str] | None = None,
 ) -> str:
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
@@ -943,6 +948,20 @@ def push_key(
             )
         withheld_shadow = shadow
         shadow = comment_only_shadow(shadow)
+
+    description = shadow.get("fields", {}).get("description")
+    if isinstance(description, str):
+        resolved = _resolve_draft_description(jira_dir, description, pushed_draft_keys(jira_dir))
+        unresolved = _draft_description_references(jira_dir, resolved)
+        if dry_run:
+            unresolved -= validated_drafts or set()
+        if unresolved:
+            if progress:
+                progress(f"{key}: blocked, description references uncreated drafts: {', '.join(sorted(unresolved))}")
+            return "blocked"
+        # Preserve the staged snapshot on failed pushes and dry runs. Resolve
+        # known mappings in the payload shared by every single-issue caller.
+        shadow = {**shadow, "fields": {**shadow["fields"], "description": resolved}}
 
     current_updated = remote_updated(jira_client, key)
     if shadow.get("baseUpdated") != current_updated:
@@ -1078,7 +1097,7 @@ def push_shadows(
     component_field_for: Callable[[str], str] | None = None,
     index_component_fields: ComponentFields = None,
 ) -> PushResult:
-    """Push drafts and shadows in a shared parent dependency order.
+    """Push drafts and shadows in a shared parent and description dependency order.
 
     Per-issue component fields and project-specific index mappings are preserved.
     Dry runs carry successful draft validation in memory without rewriting files.
@@ -1134,6 +1153,7 @@ def push_shadows(
                 jira_dir, key, jira_client, dry_run=dry_run, progress=progress,
                 component_field=component_field_for(key) if component_field_for else component_field,
                 index_component_fields=index_component_fields,
+                validated_drafts=set(validated_drafts),
             )
         except ShadowError as exc:
             failed += 1
@@ -1152,6 +1172,7 @@ def push_shadows(
     descriptions = _push_draft_descriptions(
         jira_dir, set(requested), jira_client, dry_run=dry_run, progress=progress,
         component_field=component_field, index_component_fields=index_component_fields,
+        shadow_results=results,
     )
     return PushResult(
         pushed=pushed + descriptions.pushed, skipped=skipped,
@@ -1484,6 +1505,7 @@ def _push_draft_descriptions(
     jira_dir: Path, selected: set[str], jira_client: JiraClient, *,
     dry_run: bool, progress: Progress | None, component_field: str,
     index_component_fields: ComponentFields,
+    shadow_results: Mapping[str, str] | None = None,
 ) -> PushResult:
     """Finish description references after all selected drafts have identities.
 
@@ -1498,6 +1520,15 @@ def _push_draft_descriptions(
     for key, entry in list(pending.items()):
         if key not in selected and entry["draftKey"] not in selected:
             continue
+        shadow_status = (shadow_results or {}).get(key)
+        if optional_shadow(jira_dir, key) is not None and not (dry_run and shadow_status == "pushed"):
+            # A blocked or failed shadow still owns the cached conflict
+            # baseline. Neither a correction nor its refresh may replace it.
+            if shadow_status not in {"blocked", "failed"}:
+                blocked += 1
+            if progress:
+                progress(f"{key}: description correction deferred, unpushed local changes remain")
+            continue
         original = entry["description"]
         resolved = _resolve_draft_description(jira_dir, original, mapping)
         unresolved = sorted(_draft_description_references(jira_dir, resolved))
@@ -1507,7 +1538,7 @@ def _push_draft_descriptions(
                 progress(f"{key}: description references pending, project is read-only")
             continue
         if dry_run:
-            if entry["draftKey"] not in selected:
+            if entry["draftKey"] not in selected and shadow_status != "pushed":
                 pushed += 1
             if progress:
                 progress(f"{key}: would resolve draft references in description")
@@ -1538,7 +1569,7 @@ def _push_draft_descriptions(
                     progress(f"{key}: description references pending: {', '.join(unresolved)}")
             else:
                 del pending[key]
-                if entry["draftKey"] not in selected:
+                if entry["draftKey"] not in selected and shadow_status != "pushed":
                     pushed += 1
                 if progress:
                     progress(f"{key}: resolved draft references in description")
@@ -1550,7 +1581,7 @@ def _push_draft_descriptions(
             if progress:
                 progress(error)
             continue
-        if resolved != original:
+        if resolved != original and optional_shadow(jira_dir, key) is None:
             try:
                 refresh_local_issue_after_push(
                     jira_dir, key, jira_client, entry.get("componentField") or component_field,

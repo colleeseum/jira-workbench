@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 
 import jira_workbench.service
-from jira_workbench.shadow import push_shadows
+from jira_workbench.shadow import issue_path, push_shadows, set_field
+from jira_workbench.sync import read_json
 from test_draft_description import DescriptionClient, _pending_draft_descriptions
 from test_server import _pushable_config, _synced_client
 from test_shadow import draft
@@ -34,6 +35,23 @@ def test_web_review_and_push_retry_pending_description(tmp_path: Path, monkeypat
     assert jira.refreshed_issues["SAT-1000"]["fields"]["description"] == "See /browse/SAT-1000 <script>"
     assert not _pending_draft_descriptions(tmp_path)
     assert "Pending description correction" not in web.get("/items/push-review").text
+
+
+def test_web_push_resolves_existing_issue_description_before_sending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    web = _synced_client(tmp_path, _pushable_config())
+    first = draft(tmp_path, type="Story", summary="First")
+    base = read_json(issue_path(tmp_path, "SAT-1"))
+    set_field(tmp_path, "SAT-1", "description", f"See /browse/{first}")
+    jira = DescriptionClient(updated=base["fields"]["updated"])
+    jira.refreshed_issues["SAT-1"] = base
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: jira)
+
+    result = web.post("/items/push-all", follow_redirects=False)
+
+    assert "2+pushed" in result.headers["location"]
+    assert "flash_kind=success" in result.headers["location"]
+    assert jira.refreshed_issues["SAT-1"]["fields"]["description"] == "See /browse/SAT-1000"
+    assert jira.update_calls == [("SAT-1", {"description": "See /browse/SAT-1000"}, False)]
 
 
 def test_web_push_includes_pending_reference_and_its_remaining_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

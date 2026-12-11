@@ -3,9 +3,11 @@ from pathlib import Path
 import pytest
 
 from jira_workbench.shadow import (
+    issue_path,
     load_draft,
     load_shadow,
     push_drafts,
+    push_key,
     push_shadows,
     set_field,
 )
@@ -261,3 +263,101 @@ def test_description_link_to_synced_draft_project_issue_is_not_pending(tmp_path:
     assert client.update_calls == []
     assert not _pending_draft_descriptions(tmp_path)
     assert push_shadows(tmp_path, [], client, progress=None).blocked == 0
+
+
+@pytest.mark.parametrize("component_changed", [False, True])
+def test_description_retry_preserves_conflicting_shadow_and_cached_baseline(tmp_path: Path, component_changed: bool):
+    draft(tmp_path, type="Story", summary="First", description="See DRAFT-1")
+    client = DescriptionClient()
+    client.reject_description = True
+    assert push_shadows(tmp_path, [], client, progress=None).failed == 1
+    set_field(tmp_path, "SAT-1000", "summary", "My staged summary")
+    before = {p: p.read_bytes() for p in (tmp_path / "components").rglob("*") if p.is_file()}
+    before_shadow = load_shadow(tmp_path, "SAT-1000")
+    client.reject_description = False
+    client.updated = {"SAT-1000": "2026-07-23T00:00:00.000+0000"}
+    remote = client.refreshed_issues["SAT-1000"]["fields"]
+    remote["updated"] = client.updated["SAT-1000"]
+    remote["summary"] = "Someone else's summary"
+    if component_changed:
+        remote["customfield_10071"] = {"value": "other-team"}
+
+    result = push_shadows(tmp_path, ["SAT-1000"], client, progress=None)
+
+    assert (result.pushed, result.blocked, result.failed) == (0, 1, 0)
+    assert {p: p.read_bytes() for p in (tmp_path / "components").rglob("*") if p.is_file()} == before
+    assert load_shadow(tmp_path, "SAT-1000") == before_shadow
+    assert _pending_draft_descriptions(tmp_path)
+    assert client.update_calls == []
+    retry = push_shadows(tmp_path, ["SAT-1000"], client, progress=None)
+    assert (retry.pushed, retry.blocked) == (0, 1)
+    assert client.refreshed_issues["SAT-1000"]["fields"]["summary"] == "Someone else's summary"
+
+
+@pytest.mark.parametrize("selected_draft", [False, True])
+def test_existing_description_stays_staged_when_referenced_draft_cannot_push(tmp_path: Path, selected_draft: bool):
+    cache = synced_jira_dir(tmp_path)
+    first = draft(cache, type="Story", summary="Rejected")
+    set_field(cache, "SAT-1", "description", f"See {first}")
+    base = read_json(issue_path(cache, "SAT-1"))
+    client = DescriptionClient(updated=base["fields"]["updated"], failing_summaries=("Rejected",))
+    client.refreshed_issues["SAT-1"] = base
+    selected = ["SAT-1", first] if selected_draft else ["SAT-1"]
+
+    result = push_shadows(cache, selected, client, progress=None)
+
+    assert result.pushed == 0
+    assert result.blocked == 1
+    assert load_shadow(cache, "SAT-1")["fields"]["description"] == f"See {first}"
+    assert client.update_calls == []
+
+
+def test_direct_shadow_push_resolves_previous_draft_mapping(tmp_path: Path):
+    cache = synced_jira_dir(tmp_path)
+    first = draft(cache, type="Story", summary="First")
+    base = read_json(issue_path(cache, "SAT-1"))
+    client = DescriptionClient(updated=base["fields"]["updated"])
+    client.refreshed_issues["SAT-1"] = base
+    push_shadows(cache, [first], client, progress=None)
+    set_field(cache, "SAT-1", "description", f"See {first}")
+
+    assert push_key(cache, "SAT-1", client, progress=None) == "pushed"
+    assert client.refreshed_issues["SAT-1"]["fields"]["description"] == "See SAT-1000"
+
+
+def test_existing_description_dependency_validates_without_rewriting_files(tmp_path: Path):
+    cache = synced_jira_dir(tmp_path)
+    first = draft(cache, type="Story", summary="First")
+    set_field(cache, "SAT-1", "description", f"See {first}")
+    base = read_json(issue_path(cache, "SAT-1"))
+    client = DescriptionClient(updated=base["fields"]["updated"])
+    before = {p: p.read_bytes() for p in cache.rglob("*") if p.is_file()}
+
+    result = push_shadows(cache, ["SAT-1", first], client, dry_run=True, progress=None)
+
+    assert (result.pushed, result.failed, result.blocked) == (2, 0, 0)
+    assert {p: p.read_bytes() for p in cache.rglob("*") if p.is_file()} == before
+    assert client.created == client.update_calls == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_pending_correction_follows_successful_shadow_without_double_counting(tmp_path: Path, dry_run: bool):
+    draft(tmp_path, type="Story", summary="First", description="See DRAFT-1")
+    client = DescriptionClient()
+    client.reject_description = True
+    assert push_shadows(tmp_path, [], client, progress=None).failed == 1
+    set_field(tmp_path, "SAT-1000", "summary", "Updated summary")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    client.reject_description = False
+
+    result = push_shadows(tmp_path, ["SAT-1000"], client, dry_run=dry_run, progress=None)
+
+    assert (result.pushed, result.failed, result.blocked) == (1, 0, 0)
+    if dry_run:
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+        assert client.update_calls == []
+    else:
+        assert client.refreshed_issues["SAT-1000"]["fields"]["description"] == "See SAT-1000"
+        assert client.refreshed_issues["SAT-1000"]["fields"]["summary"] == "Updated summary"
+        assert not _pending_draft_descriptions(tmp_path)
+        assert load_shadow(tmp_path, "SAT-1000") is None
