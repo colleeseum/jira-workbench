@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -1082,8 +1083,14 @@ def push_shadows(
     Per-issue component fields and project-specific index mappings are preserved.
     Dry runs carry successful draft validation in memory without rewriting files.
     """
-    requested = list(keys) if keys else all_draft_keys(jira_dir) + all_shadow_keys(jira_dir)
-    selected, dependencies = order_push_keys(jira_dir, requested)
+    pending_descriptions = _pending_draft_descriptions(jira_dir)
+    requested = list(keys) if keys else list(dict.fromkeys(
+        all_draft_keys(jira_dir) + all_shadow_keys(jira_dir) + list(pending_descriptions)
+    ))
+    selected, dependencies = order_push_keys(jira_dir, [
+        key for key in requested
+        if key not in pending_descriptions or optional_shadow(jira_dir, key) is not None
+    ])
     selected_set = set(selected)
     pushed = skipped = blocked = failed = 0
     errors: list[str] = []
@@ -1108,6 +1115,7 @@ def push_shadows(
                 jira_dir, [key], jira_client, dry_run=dry_run, progress=progress,
                 component_field=component_field, index_component_fields=index_component_fields,
                 validated_parents=validated_drafts,
+                finalize_descriptions=False,
             )
             pushed += result.pushed
             skipped += result.skipped
@@ -1141,7 +1149,15 @@ def push_shadows(
         else:
             skipped += 1
         results[key] = status
-    return PushResult(pushed=pushed, skipped=skipped, blocked=blocked, failed=failed, errors=tuple(errors))
+    descriptions = _push_draft_descriptions(
+        jira_dir, set(requested), jira_client, dry_run=dry_run, progress=progress,
+        component_field=component_field, index_component_fields=index_component_fields,
+    )
+    return PushResult(
+        pushed=pushed + descriptions.pushed, skipped=skipped,
+        blocked=blocked + descriptions.blocked, failed=failed + descriptions.failed,
+        errors=tuple(errors) + descriptions.errors,
+    )
 
 
 DRAFT_PREFIX = "DRAFT-"
@@ -1430,18 +1446,124 @@ def _record_pushed_draft(jira_dir: Path, draft_key: str, real_key: str) -> None:
     write_json(drafts_dir(jira_dir) / "_pushed.json", mapping)
 
 
+_DRAFT_DESCRIPTION_KEY = re.compile(r"(?<![\w-])DRAFT-\d+(?![\w-])")
+
+
+def _resolve_draft_description(description: str, mapping: dict[str, str]) -> str:
+    return _DRAFT_DESCRIPTION_KEY.sub(lambda match: mapping.get(match[0], match[0]), description)
+
+
+def _pending_draft_descriptions(jira_dir: Path) -> dict[str, Any]:
+    path = drafts_dir(jira_dir) / "_descriptions.json"
+    pending = read_json(path) if path.exists() else {}
+    if not isinstance(pending, dict):
+        raise ShadowError("pending draft descriptions file is not a JSON object")
+    return pending
+
+
+def _push_draft_descriptions(
+    jira_dir: Path, selected: set[str], jira_client: JiraClient, *,
+    dry_run: bool, progress: Progress | None, component_field: str,
+    index_component_fields: ComponentFields,
+) -> PushResult:
+    """Finish description references after all selected drafts have identities.
+
+    Keep the last confirmed remote description on disk until every reference
+    resolves. A retry can confirm an ambiguous update without recreating issues
+    or overwriting a description somebody edited in Jira in the meantime.
+    """
+    pending = _pending_draft_descriptions(jira_dir)
+    mapping = pushed_draft_keys(jira_dir)
+    pushed = blocked = failed = 0
+    errors: list[str] = []
+    for key, entry in list(pending.items()):
+        if key not in selected and entry["draftKey"] not in selected:
+            continue
+        original = entry["description"]
+        resolved = _resolve_draft_description(original, mapping)
+        unresolved = sorted(set(_DRAFT_DESCRIPTION_KEY.findall(resolved)))
+        if is_project_read_only(jira_dir, entry["project"]):
+            blocked += 1
+            if progress:
+                progress(f"{key}: description references pending, project is read-only")
+            continue
+        if dry_run:
+            if entry["draftKey"] not in selected:
+                pushed += 1
+            if progress:
+                progress(f"{key}: would resolve draft references in description")
+            continue
+        try:
+            if resolved != original:
+                remote = jira_client.get_issue(key, fields="*all")
+                current = remote["fields"].get("description")
+                if current not in (original, resolved):
+                    raise ShadowError("description changed in Jira; pending replacement was not applied")
+                if current != resolved:
+                    jira_client.update_issue_field(key, {"description": resolved}, notify_users=False)
+                entry["description"] = resolved
+            if unresolved:
+                blocked += 1
+                if progress:
+                    progress(f"{key}: description references pending: {', '.join(unresolved)}")
+            else:
+                del pending[key]
+                if entry["draftKey"] not in selected:
+                    pushed += 1
+                if progress:
+                    progress(f"{key}: resolved draft references in description")
+            write_json(drafts_dir(jira_dir) / "_descriptions.json", pending)
+        except Exception as exc:
+            failed += 1
+            error = f"{key}: description reference update failed (kept for retry): {exc}"
+            errors.append(error)
+            if progress:
+                progress(error)
+            continue
+        if resolved != original:
+            try:
+                refresh_local_issue_after_push(
+                    jira_dir, key, jira_client, entry.get("componentField") or component_field,
+                    index_component_fields=index_component_fields,
+                )
+            except ShadowError as exc:
+                if progress:
+                    progress(str(exc))
+    return PushResult(pushed=pushed, skipped=0, blocked=blocked, failed=failed, errors=tuple(errors))
+
+
 
 def _rewrite_draft_references(jira_dir: Path, draft_key: str, real_key: str) -> None:
     for key in all_draft_keys(jira_dir):
         draft = load_draft(jira_dir, key)
-        if draft is not None and _draft_parent(draft) == draft_key:
-            draft["fields"]["parent"] = real_key
-            save_draft(jira_dir, draft)
+        if draft is not None:
+            changed = False
+            if _draft_parent(draft) == draft_key:
+                draft["fields"]["parent"] = real_key
+                changed = True
+            description = draft["fields"].get("description")
+            if isinstance(description, str):
+                resolved = _resolve_draft_description(description, {draft_key: real_key})
+                if resolved != description:
+                    draft["fields"]["description"] = resolved
+                    changed = True
+            if changed:
+                save_draft(jira_dir, draft)
     for key in all_shadow_keys(jira_dir):
         shadow = load_shadow(jira_dir, key)
-        if shadow is not None and shadow_parent_key(shadow) == draft_key:
-            shadow["fields"]["parent"] = {"key": real_key}
-            save_shadow(jira_dir, key, shadow)
+        if shadow is not None:
+            changed = False
+            if shadow_parent_key(shadow) == draft_key:
+                shadow["fields"]["parent"] = {"key": real_key}
+                changed = True
+            description = shadow.get("fields", {}).get("description")
+            if isinstance(description, str):
+                resolved = _resolve_draft_description(description, {draft_key: real_key})
+                if resolved != description:
+                    shadow["fields"]["description"] = resolved
+                    changed = True
+            if changed:
+                save_shadow(jira_dir, key, shadow)
 
 
 
@@ -1568,6 +1690,7 @@ def push_drafts(
     component_field: str = "components",
     index_component_fields: ComponentFields = None,
     validated_parents: dict[str, str] | None = None,
+    finalize_descriptions: bool = True,
 ) -> PushResult:
     """Create every selected draft in Jira, parents before children.
 
@@ -1613,6 +1736,11 @@ def push_drafts(
         if progress:
             progress(f"{key}: {'validating' if dry_run else 'creating'} ({index}/{total})")
         try:
+            description = draft.get("fields", {}).get("description")
+            if isinstance(description, str):
+                draft["fields"]["description"] = _resolve_draft_description(
+                    description, pushed_draft_keys(jira_dir),
+                )
             create_fields, deferred = _draft_create_fields(
                 jira_dir,
                 draft,
@@ -1642,6 +1770,14 @@ def push_drafts(
             continue
         created[key] = real_key
         _record_pushed_draft(jira_dir, key, real_key)
+        description = create_fields.get("description")
+        if isinstance(description, str) and _DRAFT_DESCRIPTION_KEY.search(description):
+            pending = _pending_draft_descriptions(jira_dir)
+            pending[real_key] = {
+                "draftKey": key, "project": project, "description": description,
+                "componentField": str(draft.get("componentField") or component_field),
+            }
+            write_json(drafts_dir(jira_dir) / "_descriptions.json", pending)
         draft_path(jira_dir, key).unlink()
         _rewrite_draft_references(jira_dir, key, real_key)
         pushed += 1
@@ -1686,5 +1822,13 @@ def push_drafts(
             # and the next sync picks it up. Not a failed push.
             if progress:
                 progress(f"{key}: created {real_key}, but local refresh failed: {exc}")
+    if finalize_descriptions:
+        descriptions = _push_draft_descriptions(
+            jira_dir, set(selected), jira_client, dry_run=dry_run, progress=progress,
+            component_field=component_field, index_component_fields=index_component_fields,
+        )
+        blocked += descriptions.blocked
+        failed += descriptions.failed
+        errors.extend(descriptions.errors)
     return PushResult(pushed=pushed, skipped=skipped, blocked=blocked, failed=failed, errors=tuple(errors))
 
