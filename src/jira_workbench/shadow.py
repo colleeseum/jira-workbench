@@ -759,26 +759,53 @@ def local_issue_type(jira_dir: Path, key: str) -> str | None:
     return None
 
 
-def push_dependencies(jira_dir: Path, keys: list[str]) -> dict[str, set[str]]:
+def push_dependencies(
+    jira_dir: Path, keys: list[str], *, deferred_descriptions: set[str] | None = None,
+) -> dict[str, set[str]]:
     selected = set(keys)
     dependencies: dict[str, set[str]] = {key: set() for key in keys}
+    descriptions: dict[str, set[str]] = {}
     for key in keys:
-        shadow = load_draft(jira_dir, key) if is_draft_key(key, jira_dir) else load_shadow(jira_dir, key)
-        if shadow is None:
+        draft = is_draft_key(key, jira_dir)
+        shadow = load_draft(jira_dir, key) if draft else load_shadow(jira_dir, key)
+        if shadow is None or (not draft and withheld_read_only_changes(jira_dir, key, shadow)):
             continue
-        parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
+        parent_key = _draft_parent(shadow) if draft else shadow_parent_key(shadow)
         if parent_key in selected and parent_key != key:
             dependencies[key].add(parent_key)
-        if not is_draft_key(key, jira_dir):
+        if not draft:
             description = shadow.get("fields", {}).get("description")
             if isinstance(description, str):
-                dependencies[key].update(_draft_description_references(jira_dir, description) & selected)
+                descriptions[key] = _draft_description_references(jira_dir, description) & selected
+
+    # Parent changes must precede child creation. If a parent's description
+    # refers back to its new child, send that description in a second pass.
+    def depends_on(key: str, target: str) -> bool:
+        pending = [key]
+        seen: set[str] = set()
+        while pending:
+            candidate = pending.pop()
+            if candidate == target:
+                return True
+            if candidate not in seen:
+                seen.add(candidate)
+                pending.extend(dependencies.get(candidate, ()))
+        return False
+
+    for key, references in descriptions.items():
+        if any(depends_on(reference, key) for reference in references):
+            if deferred_descriptions is not None:
+                deferred_descriptions.add(key)
+        else:
+            dependencies[key].update(references)
     return dependencies
 
 
 def unselected_parent_blocker(jira_dir: Path, key: str, selected: set[str]) -> str | None:
     shadow = load_draft(jira_dir, key) if is_draft_key(key, jira_dir) else load_shadow(jira_dir, key)
     if shadow is None:
+        return None
+    if not is_draft_key(key, jira_dir) and withheld_read_only_changes(jira_dir, key, shadow):
         return None
     parent_key = _draft_parent(shadow) if is_draft_key(key, jira_dir) else shadow_parent_key(shadow)
     if parent_key is None or parent_key in selected:
@@ -796,9 +823,11 @@ def unselected_parent_blocker(jira_dir: Path, key: str, selected: set[str]) -> s
     return None
 
 
-def order_push_keys(jira_dir: Path, keys: list[str]) -> tuple[list[str], dict[str, set[str]]]:
+def order_push_keys(
+    jira_dir: Path, keys: list[str], *, deferred_descriptions: set[str] | None = None,
+) -> tuple[list[str], dict[str, set[str]]]:
     ordered_input = list(dict.fromkeys(keys))
-    dependencies = push_dependencies(jira_dir, ordered_input)
+    dependencies = push_dependencies(jira_dir, ordered_input, deferred_descriptions=deferred_descriptions)
     ordered: list[str] = []
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -930,6 +959,7 @@ def push_key(
     component_field: str = "components",
     index_component_fields: ComponentFields = None,
     validated_drafts: set[str] | None = None,
+    defer_description: bool = False,
 ) -> str:
     shadow = load_shadow(jira_dir, key)
     if shadow is None:
@@ -949,7 +979,12 @@ def push_key(
         withheld_shadow = shadow
         shadow = comment_only_shadow(shadow)
 
+    deferred_description = None
     description = shadow.get("fields", {}).get("description")
+    if defer_description and isinstance(description, str):
+        deferred_description = description
+        shadow = {**shadow, "fields": {k: v for k, v in shadow["fields"].items() if k != "description"}}
+        description = None
     if isinstance(description, str):
         resolved = _resolve_draft_description(jira_dir, description, pushed_draft_keys(jira_dir))
         unresolved = _draft_description_references(jira_dir, resolved)
@@ -1045,6 +1080,13 @@ def push_key(
                 jira_client.update_issue_field(key, update_fields, notify_users=False)
             except Exception as exc:
                 raise jira_update_error(key, update_fields, exc) from exc
+            if "description" in update_fields:
+                # A confirmed explicit replacement supersedes the old template.
+                # Keep it queued if the update raises or is only a dry run.
+                pending = _pending_draft_descriptions(jira_dir)
+                if key in pending:
+                    del pending[key]
+                    write_json(drafts_dir(jira_dir) / "_descriptions.json", pending)
 
     comments = shadow.get("comments", [])
     if isinstance(comments, list):
@@ -1070,6 +1112,19 @@ def push_key(
                 delete_remote_comment(jira_client, key, str(comment_id))
             except Exception as exc:
                 raise ShadowError(f"{key}: could not delete comment {comment_id}: {exc}") from exc
+
+    if deferred_description is not None:
+        # Retain the cached baseline until the description is sent. Refreshing
+        # after a promotion here could erase an intervening description conflict.
+        remaining = {
+            name: value for name, value in shadow.items()
+            if name not in FIELD_SHADOW_KEYS + COMMENT_SHADOW_KEYS
+        }
+        remaining.update(fields={"description": deferred_description}, comments=[])
+        save_shadow(jira_dir, key, remaining)
+        if progress:
+            progress(f"{key}: pushed prerequisites; description stays staged until child creation")
+        return "pushed"
 
     refresh_local_issue_after_push(
         jira_dir, key, jira_client, component_field, index_component_fields=index_component_fields
@@ -1106,10 +1161,16 @@ def push_shadows(
     requested = list(keys) if keys else list(dict.fromkeys(
         all_draft_keys(jira_dir) + all_shadow_keys(jira_dir) + list(pending_descriptions)
     ))
+    aliases = {entry["draftKey"]: key for key, entry in pending_descriptions.items()}
+    requested = list(dict.fromkeys(
+        aliases.get(key.upper(), key.upper()) if is_draft_key(key, jira_dir) else key
+        for key in requested
+    ))
+    deferred_descriptions: set[str] = set()
     selected, dependencies = order_push_keys(jira_dir, [
         key for key in requested
         if key not in pending_descriptions or optional_shadow(jira_dir, key) is not None
-    ])
+    ], deferred_descriptions=deferred_descriptions)
     selected_set = set(selected)
     pushed = skipped = blocked = failed = 0
     errors: list[str] = []
@@ -1154,6 +1215,7 @@ def push_shadows(
                 component_field=component_field_for(key) if component_field_for else component_field,
                 index_component_fields=index_component_fields,
                 validated_drafts=set(validated_drafts),
+                defer_description=key in deferred_descriptions,
             )
         except ShadowError as exc:
             failed += 1
@@ -1169,6 +1231,30 @@ def push_shadows(
         else:
             skipped += 1
         results[key] = status
+    for key in selected:
+        if key not in deferred_descriptions or results.get(key) != "pushed":
+            continue
+        try:
+            status = push_key(
+                jira_dir, key, jira_client, dry_run=dry_run, progress=progress,
+                component_field=component_field_for(key) if component_field_for else component_field,
+                index_component_fields=index_component_fields,
+                validated_drafts=set(validated_drafts),
+            )
+        except ShadowError as exc:
+            status = "failed"
+            failed += 1
+            errors.append(str(exc))
+            if progress:
+                progress(f"{key}: failed: {exc}")
+        if status != "pushed":
+            pushed -= 1
+            if status == "blocked":
+                blocked += 1
+            elif status == "skipped":
+                skipped += 1
+        results[key] = status
+
     descriptions = _push_draft_descriptions(
         jira_dir, set(requested), jira_client, dry_run=dry_run, progress=progress,
         component_field=component_field, index_component_fields=index_component_fields,
