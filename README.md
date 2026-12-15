@@ -305,11 +305,21 @@ do I work on next?" for one cached Jira board. It is not Jira's timeline
 roadmap. It shows:
 
 - The board's open issues in Jira rank order, Active section before Backlog.
-  This is the same order as the Items list's board sections.
+  This supplies the starting order, adjusted by the following constraints.
+- Earlier numeric fix versions precede later ones within the same text prefix:
+  `kube 1.5.0` before `kube 1.6.0`, independently of `envctl-gsk 1.0` before
+  `envctl-gsk 1.1`. Numbers compare numerically (`1.9` before `1.10`), and
+  trailing zeroes are equivalent (`1.0` equals `1.0.0`). Prefixes are matched
+  case-insensitively, separated from the dotted number by whitespace.
+  Jira rank breaks ties between eligible tasks, including independent prefixes
+  and tasks with no recognized numeric version. Multi-version tasks use their
+  earliest version per prefix. Completed tasks and epic context impose no
+  release prerequisite. These rules order the displayed work, without changing
+  Jira rank or restricting status transitions.
 - Each issue placed after any open issue on the board that blocks it, from
   Jira "Blocks" links. Blockers that aren't on the board are listed on the row
-  but don't move it. Issues caught in a blocking cycle keep their rank order
-  and are flagged.
+  but don't move it. Conflicting blocker or version constraints form a cycle;
+  its members keep their rank order and are flagged.
 - One numbered list of non-epic tasks, read from top to bottom in work order.
   Epic and parent context appears above each task, so tasks from different
   epics can interleave without moving a task ahead of its blocker. Parents

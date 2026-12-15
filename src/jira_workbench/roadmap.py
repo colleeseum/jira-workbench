@@ -6,8 +6,8 @@ cache:
 
 1. the board's Jira rank order (cached `boardKeys`, then `backlogKeys`,
    refreshed by `jira-wb meta refresh --boards`);
-2. adjusted so an issue never comes before an open issue that blocks it
-   (Jira "Blocks" links, stored as each item's `blockedBy`);
+2. adjusted for open blockers and numeric release order within each version
+   prefix (for example kube 1.5.0 before kube 1.6.0);
 3. shown in numbered work order, with Epic/parent context on each row.
 
 Pure functions over already-enriched item dicts (see
@@ -17,6 +17,7 @@ Pure functions over already-enriched item dicts (see
 from __future__ import annotations
 
 import heapq
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,7 +46,7 @@ class RoadmapNode:
     # done while done items are hidden) and is shown only as the parent of
     # issues that are.
     context: bool = False
-    # True when this issue sits in a blocking cycle, so its place falls
+    # True when this issue sits in a blocker/version cycle, so its place falls
     # back to plain rank order.
     in_cycle: bool = False
 
@@ -121,6 +122,33 @@ def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) 
               if b in index and not is_done(by_key.get(b, ranked[index[b]]))}
         for key, position in index.items()
     }
+    # Release order is a prerequisite alongside explicit Blocks links. Families
+    # are independent; rank still chooses among tasks whose prerequisites are met.
+    families: dict[str, dict[tuple[int, ...], set[str]]] = {}
+    for item in ranked:
+        if is_done(item) or is_epic_item(item):
+            continue
+        earliest: dict[str, tuple[int, ...]] = {}
+        for name in item_versions(item):
+            match = re.fullmatch(r"(.+?)\s+([0-9]+(?:\.[0-9]+)*)", name)
+            if match is None:
+                continue
+            prefix = match[1].strip().casefold()
+            number = tuple(int(part) for part in match[2].split("."))
+            # Treat 1.0 and 1.0.0 as the same release.
+            while len(number) > 1 and number[-1] == 0:
+                number = number[:-1]
+            earliest[prefix] = min(earliest.get(prefix, number), number)
+        for prefix, number in earliest.items():
+            families.setdefault(prefix, {}).setdefault(number, set()).add(display_name(item.get("key")))
+    for releases in families.values():
+        previous: set[str] = set()
+        for number in sorted(releases):
+            current = releases[number]
+            for key in current:
+                blockers[key].update(previous)
+            # Adjacent releases suffice: their prerequisites are transitive.
+            previous = current
     unblocks: dict[str, list[str]] = {key: [] for key in index}
     for key, dependencies in blockers.items():
         for dependency in sorted(dependencies, key=index.__getitem__):

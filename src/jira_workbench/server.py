@@ -5583,7 +5583,7 @@ def _roadmap_node_html(node: RoadmapNode, parents: list[RoadmapNode] | None = No
         )
         blocked_html = f'<span class="roadmap-blocked">blocked by {links}</span>'
     cycle_html = (
-        '<span class="roadmap-cycle" title="Part of a blocking cycle: placed by rank">&#8635; cycle</span>'
+        '<span class="roadmap-cycle" title="Conflicting blocker or version order: placed by rank">&#8635; cycle</span>'
         if node.in_cycle
         else ""
     )
@@ -5670,7 +5670,8 @@ def render_roadmap_page(
     else:
         content = (
             f'<p style="opacity: .7">{roadmap.count} issue{"" if roadmap.count == 1 else "s"} in work order: '
-            "Jira board rank, with blocked issues moved after their open blockers.</p>"
+            "Earlier numeric versions first within each prefix, with open blockers before their dependents; "
+            "Jira board rank breaks ties. Conflicting constraints are flagged as cycles.</p>"
             f'<ul class="roadmap-tree">{"".join(_roadmap_node_html(node, parents) for parents, node in ordered_work(roadmap))}</ul>'
         )
     body = f"""
