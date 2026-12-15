@@ -289,8 +289,11 @@ http://127.0.0.1:8765
 
 A work item's Children section uses the same inline editors as the Items list.
 The `+` creates a child with the parent and its component, fix version, priority,
-and assignee prefilled. Subtasks have no child-creation section. Subtasks in the
-Items list stay directly under their visible parent, including across swimlanes.
+and assignee prefilled. Under a standard issue (Story, Task, or Bug), this
+form offers only Jira subtask types and automatically selects the type when
+there is just one. Epic children retain the issue-type choice. Subtasks have no
+child-creation section. Subtasks in the Items list stay directly under their
+visible parent, including across swimlanes.
 
 With a Jira board selected and Scope set to **(any scope)**, each row has a Scope
 control for Active or Backlog. Changing it moves the issue in Jira immediately.

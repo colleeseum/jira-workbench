@@ -7,9 +7,8 @@ class IssueError(RuntimeError):
     pass
 
 
-def fetch_issue_type_fields(client: Any, project: str) -> dict[str, dict[str, object]]:
-    """One issue_createmeta call -> {issue_type_name: create_fields_dict} for
-    every creatable issue type in the project."""
+def fetch_issue_types(client: Any, project: str) -> dict[str, dict[str, object]]:
+    """Read creatable types with their fields and Jira hierarchy flags."""
     try:
         metadata = client.issue_createmeta(project)
     except Exception as exc:
@@ -30,8 +29,13 @@ def fetch_issue_type_fields(client: Any, project: str) -> dict[str, dict[str, ob
             name = item.get("name")
             fields = item.get("fields")
             if isinstance(name, str) and isinstance(fields, dict):
-                result[name] = fields
+                result[name] = item
     return result
+
+
+def fetch_issue_type_fields(client: Any, project: str) -> dict[str, dict[str, object]]:
+    """Return create fields by type name for existing callers."""
+    return {name: item["fields"] for name, item in fetch_issue_types(client, project).items()}
 
 
 def fetch_issue_edit_fields(client: Any, key: str) -> dict[str, dict[str, object]]:
