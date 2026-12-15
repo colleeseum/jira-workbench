@@ -32,7 +32,7 @@ from .issue import (
     create_issue,
     current_user_payload,
     fetch_current_user,
-    fetch_issue_type_fields,
+    fetch_issue_types,
 )
 from .metadata import (
     MetadataError,
@@ -110,6 +110,7 @@ from .sync import (
 from .view import (
     VIRTUAL_ASSIGNED,
     load_issue,
+    issue_hierarchy_level,
     VIRTUAL_NONE,
     ViewError,
     apply_shadow,
@@ -4717,6 +4718,12 @@ def render_issue_create_page(
         "type", sorted(type_fields), selected_type, TYPE_ICONS_SVG, DEFAULT_TYPE_ICON_SVG, auto_submit=True, required=True
     )
 
+    if query.get("fixed_type"):
+        type_field_html = (
+            f'<input type="hidden" name="type" value="{html.escape(selected_type)}">'
+            f'{html.escape(selected_type)}'
+        )
+
     grid_fields = [
         ("Type", type_field_html, True),
         ("Status", "To Do <em>(fixed -- new issues always start at the workflow's initial status)</em>", False),
@@ -5795,8 +5802,30 @@ def create_app(
 
     def cached_type_fields(project: str, client: Any) -> dict[str, dict[str, object]]:
         if project not in type_fields_cache:
-            type_fields_cache[project] = fetch_issue_type_fields(client, project)
-        return type_fields_cache[project]
+            type_fields_cache[project] = fetch_issue_types(client, project)
+        return {name: item["fields"] for name, item in type_fields_cache[project].items()}
+
+    def child_type_fields(project: str, client: Any, parent_key: str) -> dict[str, dict[str, object]] | None:
+        if not parent_key:
+            return None
+        try:
+            parent_issue = load_issue(jira_dir, parent_key)
+        except ViewError as exc:
+            raise IssueError(str(exc)) from exc
+        parent_type = as_dict(as_dict(parent_issue.get("fields")).get("issuetype"))
+        level = issue_hierarchy_level(parent_issue)
+        if parent_type.get("subtask") or (level is not None and level < 0):
+            raise IssueError("Subtasks cannot have children")
+        if level != 0:
+            return None
+        cached_type_fields(project, client)
+        types = {
+            name: item["fields"] for name, item in type_fields_cache[project].items()
+            if item.get("subtask") is True
+        }
+        if not types:
+            raise IssueError("No creatable subtask types are available for this parent")
+        return types
 
     # Same idea, for the Agile "Rank" custom field's id -- instance-wide
     # (not per-project), and the board-position route needs it on every
@@ -6285,6 +6314,7 @@ def create_app(
         flash: str | None = None,
         flash_kind: str | None = None,
     ) -> str:
+        fresh_form = not type
         resolved_project = project or config.default_project_key()
         if not resolved_project:
             raise HTTPException(status_code=400, detail="no project configured -- pass ?project=KEY")
@@ -6295,6 +6325,11 @@ def create_app(
                 resolved_project, config.jira_url, config.jira_email, config.jira_api_token
             )
             type_fields = cached_type_fields(resolved_project, client)
+            child_types = child_type_fields(resolved_project, client, epic or "")
+            if child_types is not None:
+                type_fields = child_types
+                if type not in type_fields:
+                    type = next(iter(type_fields)) if len(type_fields) == 1 else None
         except (MetadataError, IssueError) as exc:
             return render_issue_create_unavailable_page(resolved_project, str(exc))
         if not type_fields:
@@ -6314,7 +6349,7 @@ def create_app(
             "labels": ",".join(v for v in labels if v.strip()),
             "assignee": assignee or "",
             "reporter": reporter or "",
-            "parent": parent or "",
+            "parent": parent or epic or "",
             "epic": epic or "",
             "return_to": return_to or "",
             "board": board or "",
@@ -6324,7 +6359,7 @@ def create_app(
         # prefill) -- only applied to a fresh, untouched form (no type
         # chosen yet), so reloading after picking a Type never clobbers
         # values the user may have already edited.
-        if epic and not type:
+        if epic and fresh_form:
             epic_item = next((item for item in all_items(jira_dir, config) if item.get("key") == epic), None)
             if epic_item:
                 query["component"] = query["component"] or str(epic_item.get("component") or "")
@@ -6333,6 +6368,7 @@ def create_app(
                 query["assignee"] = query["assignee"] or str(epic_item.get("assignee") or "")
                 query["parent"] = query["parent"] or epic
 
+        query["fixed_type"] = child_types is not None and len(type_fields) == 1
         default_reporter = ""
         if any("reporter" in fields for fields in type_fields.values()):
             try:
@@ -6411,6 +6447,22 @@ def create_app(
         parent_value = _strip_sentinel(parent, "(none)")
         assignee_value = _strip_sentinel(assignee, "(unassigned)")
         label_values = comma_parts(labels)
+
+        if epic:
+            try:
+                _, validation_client = api_client_from_config(
+                    project, config.jira_url, config.jira_email, config.jira_api_token
+                )
+                child_types = child_type_fields(project, validation_client, epic)
+                if child_types is not None:
+                    if type not in child_types:
+                        return back_to_form("A child of this parent must use a subtask issue type")
+                    if not parent_value:
+                        return back_to_form("A subtask requires a parent")
+                    if child_type_fields(project, validation_client, parent_value) is None:
+                        return back_to_form("A subtask requires a standard issue as its parent")
+            except (MetadataError, IssueError) as exc:
+                return back_to_form(str(exc))
 
         if action == "draft":
             # Staged locally only: no Jira call here at all. Whether the

@@ -8040,3 +8040,110 @@ def test_roadmap_version_picker_excludes_inactive_versions_even_from_issues_and_
     text = client.get("/roadmap", params=[("fixVersion", "Inactive"), ("fixVersion", "Planned")]).text
     assert re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', text, re.S) == ["SAT-2"]
     assert 'name="fixVersion" value="Inactive"' not in text
+
+
+class SubtaskCreateJiraClient(CreateIssueJiraClient):
+    def issue_createmeta(self, project: str) -> dict[str, object]:
+        metadata = super().issue_createmeta(project)
+        for item in metadata['projects'][0]['issuetypes']:
+            item['subtask'] = item['name'] in {'QA check', 'Verification'}
+        return metadata
+
+
+def _subtask_creation_client(tmp_path, monkeypatch, names=('QA check',)):
+    _write_parent_with_child(tmp_path, parent_type={'name': 'Story', 'hierarchyLevel': 0})
+    fake = SubtaskCreateJiraClient({
+        name: {'summary': {}, 'description': {}, 'parent': {}, 'priority': {}}
+        for name in ('Story', *names)
+    })
+    monkeypatch.setattr(jira_workbench.service, 'jira_api_client', lambda _config: fake)
+    return TestClient(create_app(tmp_path, _pushable_config())), fake
+
+
+def test_child_form_automatically_selects_custom_subtask_type(tmp_path, monkeypatch):
+    client, fake = _subtask_creation_client(tmp_path, monkeypatch)
+    response = client.get('/items/new', params={'project': 'SAT', 'epic': 'SAT-1'})
+    assert response.status_code == 200
+    assert '<input type="hidden" name="type" value="QA check">' in response.text
+    assert '<option value="SAT-1" selected>' in response.text
+    assert 'name="priority"' in response.text
+    assert fake.createmeta_calls == 1
+
+
+def test_child_form_offers_only_subtask_types_when_multiple_exist(tmp_path, monkeypatch):
+    client, _ = _subtask_creation_client(tmp_path, monkeypatch, ('QA check', 'Verification'))
+    response = client.get('/items/new', params={'project': 'SAT', 'epic': 'SAT-1'})
+    assert 'QA check' in response.text
+    assert 'Verification' in response.text
+    assert 'value="Story"' not in response.text
+
+
+def test_child_form_reports_missing_subtask_types(tmp_path, monkeypatch):
+    client, _ = _subtask_creation_client(tmp_path, monkeypatch, ())
+    response = client.get('/items/new', params={'project': 'SAT', 'epic': 'SAT-1'})
+    assert 'No creatable subtask types' in response.text
+    assert 'Create issue\n' not in response.text
+
+
+@pytest.mark.parametrize('action', ['', 'draft'])
+def test_child_submission_rejects_standard_type(tmp_path, monkeypatch, action):
+    client, fake = _subtask_creation_client(tmp_path, monkeypatch)
+    response = client.post('/items/new', data={
+        'project': 'SAT', 'epic': 'SAT-1', 'parent': 'SAT-1', 'type': 'Story',
+        'summary': 'Testing', 'description': 'Test plan', 'action': action,
+    }, follow_redirects=False)
+    assert 'must+use+a+subtask' in response.headers['location']
+    assert fake.created_fields is None
+    assert not list((tmp_path / 'drafts').glob('DRAFT-*.json'))
+
+
+def test_child_submission_saves_subtask_draft_with_parent(tmp_path, monkeypatch):
+    client, fake = _subtask_creation_client(tmp_path, monkeypatch)
+    response = client.post('/items/new', data={
+        'project': 'SAT', 'epic': 'SAT-1', 'parent': 'SAT-1', 'type': 'QA check',
+        'summary': 'Testing', 'description': 'Test plan', 'action': 'draft',
+    }, follow_redirects=False)
+    assert response.headers['location'].startswith('/items/push-review?')
+    draft = read_json(next((tmp_path / 'drafts').glob('DRAFT-*.json')))
+    assert draft['fields']['parent'] == 'SAT-1'
+    assert draft['fields']['type'] == 'QA check'
+    assert fake.created_fields is None
+
+
+def test_epic_child_form_keeps_standard_issue_type_choice(tmp_path, monkeypatch):
+    client, _ = _subtask_creation_client(tmp_path, monkeypatch)
+    issue_path = tmp_path / 'components/compA/SAT-1/issue.json'
+    issue = read_json(issue_path)
+    issue['fields']['issuetype'] = {'name': 'Epic', 'hierarchyLevel': 1}
+    write_json(issue_path, issue)
+    response = client.get('/items/new', params={'project': 'SAT', 'epic': 'SAT-1'})
+    assert 'value="Story"' in response.text
+    assert '<input type="hidden" name="type" value="" required>' in response.text
+
+
+def test_child_submission_requires_parent_before_saving_draft(tmp_path, monkeypatch):
+    client, fake = _subtask_creation_client(tmp_path, monkeypatch)
+    response = client.post('/items/new', data={
+        'project': 'SAT', 'epic': 'SAT-1', 'parent': '(none)', 'type': 'QA check',
+        'summary': 'Testing', 'description': 'Test plan', 'action': 'draft',
+    }, follow_redirects=False)
+    assert 'A+subtask+requires+a+parent' in response.headers['location']
+    assert fake.created_fields is None
+    assert not list((tmp_path / 'drafts').glob('DRAFT-*.json'))
+
+
+def test_child_form_keeps_inherited_priority_after_selecting_type(tmp_path, monkeypatch):
+    client, _ = _subtask_creation_client(tmp_path, monkeypatch)
+    path = tmp_path / 'components/compA/SAT-1/issue.json'
+    issue = read_json(path)
+    issue['fields']['priority'] = {'name': 'High'}
+    write_json(path, issue)
+    build_manifest(tmp_path)
+    response = client.get('/items/new', params={'project': 'SAT', 'epic': 'SAT-1'})
+    assert 'name="priority" value="High"' in response.text
+    response = client.get('/items/new', params={
+        'project': 'SAT', 'epic': 'SAT-1', 'type': 'QA check', 'priority': 'Low',
+        'summary': 'Already entered', 'parent': 'SAT-1',
+    })
+    assert 'name="priority" value="Low"' in response.text
+    assert 'value="Already entered"' in response.text
