@@ -109,23 +109,20 @@ def board_rank_order(items: list[dict[str, Any]], board: dict[str, Any]) -> list
     return sorted(members, key=sort_key)
 
 
-def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str]]:
-    """Stable dependency order; cyclic components fall back to rank internally.
-
-    Condensing strongly connected components preserves dependencies leading into
-    and out of a cycle and flags every cycle member, including self-links.
-    Iterative traversals avoid recursion limits on large boards.
-    """
+def _work_dependencies(
+    ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]],
+) -> dict[int, set[int]]:
+    """Task positions plus shared release barriers; no task-to-task expansion."""
     index = {display_name(item.get("key")): position for position, item in enumerate(ranked)}
     blockers = {
-        key: {b for b in ranked[position].get("blockedBy") or []
-              if b in index and not is_done(by_key.get(b, ranked[index[b]]))}
-        for key, position in index.items()
+        position: {index[b] for b in item.get("blockedBy") or []
+                   if b in index and not is_done(by_key.get(b, ranked[index[b]]))}
+        for position, item in enumerate(ranked)
     }
     # Release order is a prerequisite alongside explicit Blocks links. Families
     # are independent; rank still chooses among tasks whose prerequisites are met.
-    families: dict[str, dict[tuple[int, ...], set[str]]] = {}
-    for item in ranked:
+    families: dict[str, dict[tuple[int, ...], set[int]]] = {}
+    for position, item in enumerate(ranked):
         if is_done(item) or is_epic_item(item):
             continue
         earliest: dict[str, tuple[int, ...]] = {}
@@ -140,27 +137,40 @@ def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) 
                 number = number[:-1]
             earliest[prefix] = min(earliest.get(prefix, number), number)
         for prefix, number in earliest.items():
-            families.setdefault(prefix, {}).setdefault(number, set()).add(display_name(item.get("key")))
+            families.setdefault(prefix, {}).setdefault(number, set()).add(position)
     for releases in families.values():
-        previous: set[str] = set()
+        previous: set[int] = set()
         for number in sorted(releases):
             current = releases[number]
-            for key in current:
-                blockers[key].update(previous)
-            # Adjacent releases suffice: their prerequisites are transitive.
+            if previous:
+                barrier = len(blockers)
+                blockers[barrier] = previous
+                for key in current:
+                    blockers[key].add(barrier)
             previous = current
-    unblocks: dict[str, list[str]] = {key: [] for key in index}
+    return blockers
+
+
+def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str]]:
+    """Stable dependency order; cyclic components fall back to rank internally.
+
+    Shared release barriers keep the graph linear in version memberships and
+    explicit blocker links. Condensing strongly connected components preserves
+    dependencies into and out of cycles. Barriers never appear in the result.
+    """
+    blockers = _work_dependencies(ranked, by_key)
+    unblocks: dict[int, list[int]] = {key: [] for key in blockers}
     for key, dependencies in blockers.items():
-        for dependency in sorted(dependencies, key=index.__getitem__):
+        for dependency in sorted(dependencies):
             unblocks[dependency].append(key)
 
-    visited: set[str] = set()
-    finished: list[str] = []
-    for start in index:
+    visited: set[int] = set()
+    finished: list[int] = []
+    for start in blockers:
         if start in visited:
             continue
         visited.add(start)
-        stack = [(start, iter(sorted(blockers[start], key=index.__getitem__)))]
+        stack = [(start, iter(sorted(blockers[start])))]
         while stack:
             key, neighbors = stack[-1]
             neighbor = next(neighbors, None)
@@ -169,15 +179,15 @@ def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) 
                 stack.pop()
             elif neighbor not in visited:
                 visited.add(neighbor)
-                stack.append((neighbor, iter(sorted(blockers[neighbor], key=index.__getitem__))))
+                stack.append((neighbor, iter(sorted(blockers[neighbor]))))
 
-    component_for: dict[str, int] = {}
-    components: list[list[str]] = []
+    component_for: dict[int, int] = {}
+    components: list[list[int]] = []
     for start in reversed(finished):
         if start in component_for:
             continue
         component = len(components)
-        members: list[str] = []
+        members: list[int] = []
         pending = [start]
         component_for[start] = component
         while pending:
@@ -187,7 +197,7 @@ def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) 
                 if neighbor not in component_for:
                     component_for[neighbor] = component
                     pending.append(neighbor)
-        components.append(sorted(members, key=index.__getitem__))
+        components.append(sorted(members))
 
     cycle = {key for members in components for key in members if len(members) > 1 or key in blockers[key]}
     waiting = [set() for _ in components]
@@ -201,20 +211,22 @@ def work_order(ranked: list[dict[str, Any]], by_key: dict[str, dict[str, Any]]) 
                 dependents[other].add(owner)
 
     def priority(component: int) -> tuple[bool, int, int]:
-        first = components[component][0]
-        return first in cycle, index[first], component
+        tasks = [key for key in components[component] if key < len(ranked)]
+        # Drain ready barriers immediately so newly eligible tasks compete by
+        # their own Jira rank, rather than by a synthetic node's position.
+        return (tasks[0] in cycle, tasks[0], component) if tasks else (False, -1, component)
 
     ready = [priority(c) for c, dependencies in enumerate(waiting) if not dependencies]
     heapq.heapify(ready)
     result: list[dict[str, Any]] = []
     while ready:
         _, _, component = heapq.heappop(ready)
-        result.extend(ranked[index[key]] for key in components[component])
+        result.extend(ranked[key] for key in components[component] if key < len(ranked))
         for dependent in dependents[component]:
             waiting[dependent].remove(component)
             if not waiting[dependent]:
                 heapq.heappush(ready, priority(dependent))
-    return result, cycle
+    return result, {display_name(ranked[key].get("key")) for key in cycle if key < len(ranked)}
 
 
 def _open_blockers(item: dict[str, Any], by_key: dict[str, dict[str, Any]]) -> list[Blocker]:
