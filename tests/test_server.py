@@ -8357,3 +8357,22 @@ def test_scope_move_json_noop_and_cross_origin_protection(tmp_path, monkeypatch)
     }, data={**data, "target_scope": "active"})
     assert response.status_code == 403
     assert fake.move_calls == []
+
+
+@pytest.mark.parametrize("source", ["config", "cookie"])
+def test_scope_form_return_url_contains_restored_effective_filter(tmp_path, source):
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlparse
+
+    client = _scope_list_client(tmp_path)
+    if source == "config":
+        config = replace(_pushable_config(), view_board="SAT board", view_board_scope="backlog", view_swimlane="component")
+        client = TestClient(create_app(tmp_path, config))
+    else:
+        client.get("/", params={"board": "SAT board", "board_scope": "backlog", "swimlane": "component", "active": ""})
+    response = client.get("/")
+    assert response.url.query == b""
+    form = response.text.split('action="/items/SAT-1/board-scope"', 1)[1].split("</form>", 1)[0]
+    return_to = html.unescape(re.search(r'name="return_to" value="([^"]+)"', form).group(1))
+    assert parse_qs(urlparse(return_to).query)["board_scope"] == ["backlog"]
+    assert 'class="swimlane-header section-header"' not in response.text

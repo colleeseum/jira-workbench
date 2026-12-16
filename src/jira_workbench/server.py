@@ -2897,7 +2897,9 @@ async function jiraWbScopeSelected(container, value, previous) {
       option.classList.toggle('selected', option.dataset.value === result.scope);
     });
     // Membership and section order need the server's filtered/ranked view.
-    if (new URL(location.href).searchParams.get('board_scope') || document.querySelector('.section-header')) {
+    var destination = form.querySelector('input[name="return_to"]');
+    var effectiveView = new URL(destination ? destination.value : location.href, location.href);
+    if (effectiveView.searchParams.get('board_scope') || document.querySelector('.section-header')) {
       jiraWbRememberListScroll(form);
       window.location.reload();
     }

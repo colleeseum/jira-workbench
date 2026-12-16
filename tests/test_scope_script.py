@@ -8,7 +8,7 @@ import pytest
 from jira_workbench.server import BOARD_SCOPE_SCRIPT
 
 
-@pytest.mark.parametrize("mode", ["success", "failure", "network", "filtered", "sections"])
+@pytest.mark.parametrize("mode", ["success", "failure", "network", "filtered", "sections", "config_filtered", "cookie_filtered"])
 def test_scope_picker_pending_confirmation_and_recovery(mode: str) -> None:
     node = shutil.which("node")
     if node is None:
@@ -28,7 +28,15 @@ const pills = {
 };
 const form = {
   action: '/items/SAT-1/board-scope',
-  querySelector(selector) { return selector === '[data-scope-error]' ? error : hidden; },
+  querySelector(selector) {
+    if (selector === '[data-scope-error]') return error;
+    if (selector === 'input[name="return_to"]') {
+      if (mode === 'config_filtered') return {value: '/?board=Team&board_scope=backlog&swimlane=component'};
+      if (mode === 'cookie_filtered') return {value: '/?board=Team&board_scope=active&swimlane=component'};
+      return null;
+    }
+    return hidden;
+  },
   appendChild(value) { error = value; }
 };
 const option = {dataset: {value: 'active'}, classList: {toggle(name, selected) { this.selected = selected; }}};
@@ -77,7 +85,7 @@ global.fetch = (url, options) => {
     assert.equal(container.current, '["active"]');
     assert.equal(option.classList.selected, true);
     assert.equal(error, null);
-    assert.equal(reloads, ['filtered', 'sections'].includes(mode) ? 1 : 0);
+    assert.equal(reloads, ['filtered', 'sections', 'config_filtered', 'cookie_filtered'].includes(mode) ? 1 : 0);
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
