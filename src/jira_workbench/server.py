@@ -2901,7 +2901,11 @@ async function jiraWbScopeSelected(container, value, previous) {
     var effectiveView = new URL(destination ? destination.value : location.href, location.href);
     if (effectiveView.searchParams.get('board_scope') || document.querySelector('.section-header')) {
       jiraWbRememberListScroll(form);
-      window.location.reload();
+      // Use the same saved-result marker as form redirects so the shared
+      // list-scroll restoration code accepts this navigation.
+      effectiveView.searchParams.set('flash', result.message || 'Scope updated');
+      effectiveView.searchParams.set('flash_kind', 'success');
+      window.location.assign(effectiveView.href);
     }
   } catch (failure) {
     hidden.value = previous[0] || '';

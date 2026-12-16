@@ -307,7 +307,7 @@ issue in Jira immediately and preserves the current filters; an issue moved
 out of the selected scope disappears from that filtered list. The pill shows
 “Moving…” while the request is pending and updates after server confirmation.
 Unfiltered swimlane views update in place; filtered or sectioned views refresh
-automatically. A failed or unconfirmed move keeps the last confirmed label and
+automatically while preserving the list scroll position. A failed or unconfirmed move keeps the last confirmed label and
 shows an inline error.
 
 ### Roadmap
