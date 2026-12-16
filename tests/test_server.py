@@ -8301,3 +8301,78 @@ def test_resolution_save_has_progress_feedback_in_list_and_detail(tmp_path: Path
         assert 'data-status-save-message role="status" hidden' in form
         assert "Saving locally…" in form
         assert "function jiraWbStatusSubmit(container)" in response.text
+
+
+@pytest.mark.parametrize("key,target", [("SAT-1", "active"), ("SAT-2", "backlog")])
+def test_scope_move_json_confirms_updated_scope_and_cache(tmp_path, monkeypatch, key, target):
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+    response = client.post(f"/items/{key}/board-scope", headers={"Accept": "application/json"}, data={
+        "project": "SAT", "board": "SAT board", "target_scope": target,
+    }, follow_redirects=False)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "scope": target, "message": f"Moved {key} to {target.title()}"}
+    assert len(fake.move_calls) == 1
+    rendered = client.get("/", params={"board": "SAT board", "swimlane": "component", "active": ""}).text
+    form = rendered.split(f'action="/items/{key}/board-scope"', 1)[1].split("</form>", 1)[0]
+    assert f'name="target_scope" value="{target}"' in form
+    assert f'<span>{target.title()}</span>' in form
+    assert 'data-on-select="jiraWbScopeSelected"' in form
+    assert "async function jiraWbScopeSelected" in rendered
+
+
+@pytest.mark.parametrize("problem", ["bad_scope", "wrong_project", "read_only", "jira_failure"])
+def test_scope_move_json_errors_do_not_confirm_or_change_scope(tmp_path, monkeypatch, problem):
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    if problem == "read_only":
+        write_project_registry(tmp_path, (ProjectSettings(key="SAT", read_only=True),))
+    if problem == "jira_failure":
+        def fail(*args, **kwargs):
+            raise RuntimeError("Synthetic Jira failure")
+        fake.post = fail
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+    cache = read_json(tmp_path / "meta/SAT/boards.json")
+    response = client.post("/items/SAT-1/board-scope", headers={"Accept": "application/json"}, data={
+        "project": "OTHER" if problem == "wrong_project" else "SAT",
+        "board": "SAT board", "target_scope": "invalid" if problem == "bad_scope" else "active",
+    })
+    assert response.json()["ok"] is False
+    assert response.json()["error"]
+    assert "scope" not in response.json()
+    assert read_json(tmp_path / "meta/SAT/boards.json") == cache
+    assert fake.move_calls == []
+
+
+def test_scope_move_json_noop_and_cross_origin_protection(tmp_path, monkeypatch):
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+    data = {"project": "SAT", "board": "SAT board", "target_scope": "backlog"}
+    response = client.post("/items/SAT-1/board-scope", headers={"Accept": "application/json"}, data=data)
+    assert response.json() == {"ok": True, "scope": "backlog", "message": "SAT-1 is already in Backlog"}
+    response = client.post("/items/SAT-1/board-scope", headers={
+        "Accept": "application/json", "Origin": "https://example.invalid",
+    }, data={**data, "target_scope": "active"})
+    assert response.status_code == 403
+    assert fake.move_calls == []
+
+
+@pytest.mark.parametrize("source", ["config", "cookie"])
+def test_scope_form_return_url_contains_restored_effective_filter(tmp_path, source):
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlparse
+
+    client = _scope_list_client(tmp_path)
+    if source == "config":
+        config = replace(_pushable_config(), view_board="SAT board", view_board_scope="backlog", view_swimlane="component")
+        client = TestClient(create_app(tmp_path, config))
+    else:
+        client.get("/", params={"board": "SAT board", "board_scope": "backlog", "swimlane": "component", "active": ""})
+    response = client.get("/")
+    assert response.url.query == b""
+    form = response.text.split('action="/items/SAT-1/board-scope"', 1)[1].split("</form>", 1)[0]
+    return_to = html.unescape(re.search(r'name="return_to" value="([^"]+)"', form).group(1))
+    assert parse_qs(urlparse(return_to).query)["board_scope"] == ["backlog"]
+    assert 'class="swimlane-header section-header"' not in response.text

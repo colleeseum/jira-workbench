@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 import uvicorn
 from markdown_it import MarkdownIt
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from .assistant import ENGINES as ASSISTANT_ENGINES
 from .assistant import ask_streaming as assistant_ask_streaming
@@ -2090,6 +2090,7 @@ def _board_scope_cell_html(renderer: _ItemRowRenderer, item: dict[str, Any], boa
         single=True,
         pill_label=lambda value: _BOARD_SCOPE_LABELS.get(value, value),
         value_field_name="target_scope",
+        on_select="jiraWbScopeSelected",
         extra_hidden=hidden,
     )
 
@@ -2297,6 +2298,8 @@ def render_items_page(
         new_issue_href = f"/items/new?{urlencode(new_issue_base_params)}"
         bottom_fab_html = f'<p><a href="{new_issue_href}" class="new-issue-fab" title="Create a new Jira issue">+</a></p>'
     pill_select_script = PILL_SELECT_SCRIPT + STATUS_PILL_SCRIPT if any_editable else ""
+    if any_editable and show_scope_column:
+        pill_select_script += BOARD_SCOPE_SCRIPT
     swimlane_script = SWIMLANE_TOGGLE_SCRIPT if swimlane_mode != "none" else ""
     board_sections_script = BOARD_SECTIONS_SCRIPT if sections_mode else ""
     bulk_edit_bar_html = ""
@@ -2724,6 +2727,7 @@ function jiraWbPillPopulate(container) {
 }
 function jiraWbPillToggle(trigger) {
   var container = trigger.closest('.pill-select');
+  if (container.dataset.saving) return;
   var menu = jiraWbPillPopulate(container);
   var wasOpen = menu.classList.contains('open');
   document.querySelectorAll('.pill-select-menu.open').forEach(function (m) {
@@ -2763,6 +2767,8 @@ function jiraWbPillApplyFilter(menu, needle) {
 function jiraWbPillOptionClick(optionEl) {
   // Single-select: sets the one value and submits immediately.
   var container = optionEl.closest('.pill-select');
+  if (container.dataset.saving) return;
+  var previous = jiraWbPillCurrent(container);
   var value = optionEl.getAttribute('data-value');
   var hiddenInput = container.closest('form').querySelector('input[name="' + container.dataset.valueField + '"]');
   if (hiddenInput) hiddenInput.value = value;
@@ -2770,7 +2776,7 @@ function jiraWbPillOptionClick(optionEl) {
   container.querySelector('.pill-select-menu').classList.remove('open');
   var hook = container.dataset.onSelect;
   if (hook && window[hook]) {
-    window[hook](container, value);
+    window[hook](container, value, previous);
   } else {
     jiraWbSubmitField(container.closest('form'));
   }
@@ -2859,6 +2865,65 @@ function jiraWbStatusSubmit(container) {
 }
 </script>
 """
+
+BOARD_SCOPE_SCRIPT = """
+<script>
+async function jiraWbScopeSelected(container, value, previous) {
+  if (container.dataset.saving) return;
+  var form = container.closest('form');
+  var hidden = form.querySelector('input[name="target_scope"]');
+  var pills = container.querySelector('.pill-select-pills');
+  var original = pills.cloneNode(true);
+  var error = form.querySelector('[data-scope-error]');
+  if (error) error.remove();
+  container.dataset.saving = '1';
+  container.setAttribute('aria-busy', 'true');
+  pills.textContent = 'Moving…';
+  try {
+    var response = await fetch(form.action, {
+      method: 'POST', headers: {'Accept': 'application/json'},
+      body: new URLSearchParams(new FormData(form))
+    });
+    var result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || 'Move failed');
+    if (result.scope !== 'active' && result.scope !== 'backlog') throw new Error('Invalid move confirmation');
+    hidden.value = result.scope;
+    container.setAttribute('data-current', JSON.stringify([result.scope]));
+    var pill = document.createElement('span');
+    pill.className = 'pill';
+    pill.textContent = result.scope === 'active' ? 'Active' : 'Backlog';
+    pills.replaceChildren(pill);
+    container.querySelectorAll('.pill-select-option').forEach(function (option) {
+      option.classList.toggle('selected', option.dataset.value === result.scope);
+    });
+    // Membership and section order need the server's filtered/ranked view.
+    var destination = form.querySelector('input[name="return_to"]');
+    var effectiveView = new URL(destination ? destination.value : location.href, location.href);
+    if (effectiveView.searchParams.get('board_scope') || document.querySelector('.section-header')) {
+      jiraWbRememberListScroll(form);
+      // Use the same saved-result marker as form redirects so the shared
+      // list-scroll restoration code accepts this navigation.
+      effectiveView.searchParams.set('flash', result.message || 'Scope updated');
+      effectiveView.searchParams.set('flash_kind', 'success');
+      window.location.assign(effectiveView.href);
+    }
+  } catch (failure) {
+    hidden.value = previous[0] || '';
+    container.setAttribute('data-current', JSON.stringify(previous));
+    pills.replaceChildren(...original.childNodes);
+    error = document.createElement('span');
+    error.setAttribute('data-scope-error', '');
+    error.setAttribute('role', 'alert');
+    error.textContent = 'Move not confirmed: ' + failure.message + '. Refresh to check the current scope before retrying.';
+    form.appendChild(error);
+  } finally {
+    delete container.dataset.saving;
+    container.removeAttribute('aria-busy');
+  }
+}
+</script>
+"""
+
 
 ROW_EDIT_SCROLL_SCRIPT = """
 <script>
@@ -7020,28 +7085,34 @@ def create_app(
 
     @app.post("/items/{key}/board-scope", dependencies=[Depends(_require_same_origin)])
     def post_item_board_scope(
-        key: str, project: str = Form(...), board: str = Form(...),
+        request: Request, key: str, project: str = Form(...), board: str = Form(...),
         target_scope: str = Form(...), return_to: str = Form(""),
-    ) -> RedirectResponse:
+    ) -> Response:
+        def respond(message: str, *, error: bool = False) -> Response:
+            if "application/json" in request.headers.get("accept", ""):
+                return JSONResponse(
+                    {"ok": False, "error": message} if error
+                    else {"ok": True, "scope": target_scope, "message": message}
+                )
+            return _redirect_after_edit(
+                key, flash=message, flash_kind="error" if error else "success", return_to=return_to,
+            )
+
         if target_scope not in _BOARD_SCOPE_LABELS:
-            return _redirect_after_edit(key, flash=f"unknown scope {target_scope!r}",
-                                        flash_kind="error", return_to=return_to)
+            return respond(f"unknown scope {target_scope!r}", error=True)
         actual_project = issue_project_key(_require_synced(key)["issue"])
         if project.strip() and project.strip() != actual_project:
-            return _redirect_after_edit(key, flash=f"{key} belongs to project {actual_project}, not {project}",
-                                        flash_kind="error", return_to=return_to)
+            return respond(f"{key} belongs to project {actual_project}, not {project}", error=True)
         if is_project_read_only(jira_dir, actual_project):
-            return _redirect_after_edit(key, flash=f"project {actual_project} is read-only",
-                                        flash_kind="error", return_to=return_to)
+            return respond(f"project {actual_project} is read-only", error=True)
         board_entry = _find_board_entry(jira_dir, actual_project, board)
         current_scope = "backlog" if key in ((board_entry or {}).get("backlogKeys") or []) else "active"
         if board_entry is not None and current_scope == target_scope:
-            return _redirect_after_edit(key, flash=f"{key} is already in {_BOARD_SCOPE_LABELS[target_scope]}",
-                                        return_to=return_to)
+            return respond(f"{key} is already in {_BOARD_SCOPE_LABELS[target_scope]}")
         result = post_item_board_position(key, board, target_scope, actual_project, "", "")
-        return _redirect_after_edit(
-            key, flash=result.get("error") or f"Moved {key} to {_BOARD_SCOPE_LABELS[target_scope]}",
-            flash_kind="success" if result["ok"] else "error", return_to=return_to,
+        return respond(
+            result.get("error") or f"Moved {key} to {_BOARD_SCOPE_LABELS[target_scope]}",
+            error=not result["ok"],
         )
 
     @app.post("/items/{key}/comments", dependencies=[Depends(_require_same_origin)])
