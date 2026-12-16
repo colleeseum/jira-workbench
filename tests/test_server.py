@@ -8170,3 +8170,87 @@ def test_roadmap_numeric_release_order_is_rendered_with_cycle_context(
     assert keys == (["SAT-2", "SAT-1"] if conflicting_blocker else ["SAT-1", "SAT-2"])
     title = 'title="Conflicting blocker or version order: placed by rank"'
     assert response.text.count(title) == (2 if conflicting_blocker else 0)
+
+
+def _busy_status_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from contextlib import contextmanager
+    from jira_workbench import sync
+
+    client = _synced_client(tmp_path)
+    _mark_status_observed_as_done(tmp_path, "SAT-1", "Done")
+    original_lock = sync.sync_lock
+    attempts = 0
+
+    @contextmanager
+    def busy_once(*args: Any, **kwargs: Any):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sync.SyncLockBusy("Synthetic refresh")
+        with original_lock(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(sync, "sync_lock", busy_once)
+    monkeypatch.setattr(jira_workbench.server, "STATUS_SYNC_WAIT_SECONDS", 0, raising=False)
+    return client
+
+
+def test_resolution_save_timeout_preserves_values_for_explicit_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _busy_status_client(tmp_path, monkeypatch)
+    submitted = {"status": "Done", "resolution": "Fixed", "return_to": "/?project=SAT&active=1"}
+
+    response = client.post("/items/SAT-1/status", data=submitted, follow_redirects=False)
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    assert "Status not saved yet" in response.text
+    assert load_shadow(tmp_path, "SAT-1") is None
+    assert '<form method="post" action="/items/SAT-1/status">' in response.text
+    assert 'http-equiv="refresh"' not in response.text
+    retry_values = {
+        name: html.unescape(value)
+        for name, value in re.findall(r'<input type="hidden" name="(status|resolution|return_to)" value="([^"]*)">', response.text)
+    }
+    assert retry_values == submitted
+
+    retry = client.post("/items/SAT-1/status", data=retry_values, follow_redirects=False)
+
+    assert retry.status_code == 303
+    assert retry.headers["location"].startswith("/?project=SAT&active=1&")
+    shadow = load_shadow(tmp_path, "SAT-1")
+    assert shadow["fields"]["status"] == "Done"
+    assert shadow["statusChange"] == {"resolution": "Fixed"}
+
+
+def test_status_retry_page_escapes_submitted_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _busy_status_client(tmp_path, monkeypatch)
+    value = '\"><script>alert(1)</script>'
+    response = client.post("/items/SAT-1/status", data={
+        "status": value, "resolution": value, "return_to": value,
+    }, follow_redirects=False)
+    assert response.status_code == 503
+    assert value not in response.text
+    assert response.text.count(html.escape(value, quote=True)) == 3
+    assert load_shadow(tmp_path, "SAT-1") is None
+
+
+def test_status_save_still_waits_for_short_lock_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _busy_status_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(jira_workbench.server, "STATUS_SYNC_WAIT_SECONDS", 5)
+    response = client.post("/items/SAT-1/status", data={
+        "status": "Done", "resolution": "Fixed",
+    }, follow_redirects=False)
+    assert response.status_code == 303
+    assert load_shadow(tmp_path, "SAT-1")["statusChange"] == {"resolution": "Fixed"}
+
+
+def test_resolution_save_has_progress_feedback_in_list_and_detail(tmp_path: Path) -> None:
+    client = _synced_client(tmp_path)
+    for path in ("/", "/items/SAT-1"):
+        response = client.get(path)
+        status_start = response.text.index('action="/items/SAT-1/status"')
+        form = response.text[status_start:].split("</form>", 1)[0]
+        assert 'data-on-select="jiraWbStatusSubmit"' in form
+        assert 'data-status-save-message role="status" hidden' in form
+        assert "Saving locally…" in form
+        assert "function jiraWbStatusSubmit(container)" in response.text
