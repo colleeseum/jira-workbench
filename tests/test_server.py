@@ -7502,15 +7502,62 @@ def test_items_page_any_scope_shows_scope_pill_per_row(tmp_path: Path) -> None:
     assert 'colspan="10"' in response.text
 
 
-def test_items_page_hides_scope_pill_when_scope_filtered_or_no_board(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scope,key", [("backlog", "SAT-1"), ("active", "SAT-2")])
+@pytest.mark.parametrize("swimlane", ["none", "component", "version"])
+def test_items_page_keeps_scope_pill_when_scope_filtered(
+    tmp_path: Path, scope: str, key: str, swimlane: str,
+) -> None:
     client = _scope_list_client(tmp_path)
+    response = client.get("/", params={
+        "board": "SAT board", "board_scope": scope, "active": "", "swimlane": swimlane,
+    })
+    assert "<th>Scope</th>" in response.text
+    form = response.text.split(f'action="/items/{key}/board-scope"', 1)[1].split("</form>", 1)[0]
+    assert f'name="target_scope" value="{scope}"' in form
+    assert f"<span>{scope.title()}</span>" in form
+    assert f"board_scope={scope}" in form
+    assert 'name="board" value="SAT board"' in form
+    if swimlane != "none":
+        assert 'colspan="10"' in response.text
 
-    scoped = client.get("/", params={"board": "SAT board", "board_scope": "backlog", "active": ""})
-    no_board = client.get("/", params={"active": ""})
 
-    for response in (scoped, no_board):
-        assert "<th>Scope</th>" not in response.text
-        assert "/board-scope" not in response.text
+@pytest.mark.parametrize("board", ["", "Modified Items"])
+def test_items_page_hides_scope_pill_without_a_selected_board(tmp_path: Path, board: str) -> None:
+    client = _scope_list_client(tmp_path)
+    response = client.get("/", params={"active": "", "board": board})
+    assert "<th>Scope</th>" not in response.text
+    assert "/board-scope" not in response.text
+
+
+@pytest.mark.parametrize("current,target,key", [("backlog", "active", "SAT-1"), ("active", "backlog", "SAT-2")])
+def test_scope_pill_moves_issue_out_of_filtered_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: str, target: str, key: str,
+) -> None:
+    client = _scope_list_client(tmp_path)
+    fake = BoardPositionJiraClient()
+    monkeypatch.setattr(jira_workbench.service, "jira_api_client", lambda _config: fake)
+    return_to = f"/?board=SAT+board&board_scope={current}&active=&swimlane=component"
+    before = client.get(return_to)
+    assert f'action="/items/{key}/board-scope"' in before.text
+    result = client.post(f"/items/{key}/board-scope", data={
+        "project": "SAT", "board": "SAT board", "target_scope": target, "return_to": return_to,
+    })
+    assert result.url.params["board_scope"] == current
+    assert result.url.params["swimlane"] == "component"
+    assert result.url.params["flash"] == f"Moved {key} to {target.title()}"
+    assert f'<a href="/items/{key}">{key}</a>' not in result.text
+    assert len(fake.move_calls) == 1
+    assert fake.rank_calls == []
+
+
+@pytest.mark.parametrize("scope", ["active", "backlog"])
+def test_scope_filtered_read_only_rows_show_scope_without_move_form(tmp_path: Path, scope: str) -> None:
+    client = _scope_list_client(tmp_path)
+    write_project_registry(tmp_path, (ProjectSettings(key="SAT", read_only=True),))
+    response = client.get("/", params={"board": "SAT board", "board_scope": scope, "active": ""})
+    assert "<th>Scope</th>" in response.text
+    assert f'<td class="pill-select-row-cell">{scope.title()}</td>' in response.text
+    assert "/board-scope" not in response.text
 
 
 def test_post_item_board_scope_moves_issue_and_returns_to_list(

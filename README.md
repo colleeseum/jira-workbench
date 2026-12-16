@@ -295,8 +295,10 @@ there is just one. Epic children retain the issue-type choice. Subtasks have no
 child-creation section. Subtasks in the Items list stay directly under their
 visible parent, including across swimlanes.
 
-With a Jira board selected and Scope set to **(any scope)**, each row has a Scope
-control for Active or Backlog. Changing it moves the issue in Jira immediately.
+With a Jira board selected, each row shows its Active/Backlog Scope control,
+including when Scope is filtered to Active or Backlog. Changing it moves the
+issue in Jira immediately and preserves the current filters; an issue moved
+out of the selected scope disappears from that filtered list.
 
 ### Roadmap
 

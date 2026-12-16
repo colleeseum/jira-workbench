@@ -2200,12 +2200,9 @@ def render_items_page(
     selected_projects_for_create = [value for value in query.get("project", []) if value]
     if len(selected_projects_for_create) == 1:
         new_issue_base_params["project"] = selected_projects_for_create[0]
-    # With a real board selected and "(any scope)", each row gets a Scope
-    # pill (Active/Backlog) that moves the issue on that board -- the only
-    # way to see or change an item's scope when swimlanes replace the
-    # Active/Backlog sections, and a click-only alternative to dragging
-    # between sections otherwise.
-    show_scope_column = bool(board_value) and board_value != MODIFIED_BOARD_NAME and not board_scope_value
+    # Keep scope controls available in filtered board views too, so an issue
+    # can move out of Active or Backlog without first clearing the filter.
+    show_scope_column = bool(board_value) and board_value != MODIFIED_BOARD_NAME
     column_count = 1 + len(_ItemRowRenderer.COLUMN_LABELS) + (1 if show_scope_column else 0)
     # Sub-tasks always sit directly under their parent, regardless of sort,
     # swimlane, or board section -- applied last, over the final order. A
