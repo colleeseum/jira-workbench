@@ -260,3 +260,108 @@ def test_version_filter_keeps_dependency_order_and_show_done_behavior() -> None:
     board = _board(["A", "C", "B"])
     assert [n.key for _, n in ordered_work(build_roadmap(items, board, versions=["v2"]))] == ["B", "A"]
     assert [n.key for _, n in ordered_work(build_roadmap(items, board, versions=["v1"], include_done=True))] == ["A", "C"]
+
+
+def test_numeric_release_order_overrides_rank_with_independent_prefixes() -> None:
+    ranked = [_item("K-LATE") | {"fixVersion": "kube 1.6.0"},
+              _item("E-LATE") | {"fixVersion": "envctl-gsk 1.1"},
+              _item("E-EARLY") | {"fixVersion": "envctl-gsk 1.0"},
+              _item("K-EARLY") | {"fixVersion": "kube 1.5.0"}]
+    ordered, cycle = work_order(ranked, {item["key"]: item for item in ranked})
+    assert _keys(ordered) == ["E-EARLY", "E-LATE", "K-EARLY", "K-LATE"]
+    assert cycle == set()
+
+
+@pytest.mark.parametrize("early,late", [
+    ("kube 1.9.0", "kube 1.10.0"),
+    ("kube 1.5.9", "kube 1.5.10"),
+    ("kube 1.99", "kube 2.0"),
+    ("KUBE 1.0", "kube 1.1"),
+])
+def test_release_numbers_are_compared_numerically(early: str, late: str) -> None:
+    ranked = [_item("LATE") | {"fixVersion": late}, _item("EARLY") | {"fixVersion": early}]
+    assert _keys(work_order(ranked, {i["key"]: i for i in ranked})[0]) == ["EARLY", "LATE"]
+
+
+def test_every_task_in_an_earlier_release_precedes_the_next_release() -> None:
+    ranked = [_item("LATE") | {"fixVersion": "kube 1.6"},
+              _item("A") | {"fixVersion": "kube 1.5"},
+              _item("B") | {"fixVersion": "kube 1.5"}]
+    assert _keys(work_order(ranked, {i["key"]: i for i in ranked})[0]) == ["A", "B", "LATE"]
+
+
+def test_same_release_unversioned_and_unrecognized_versions_keep_rank() -> None:
+    ranked = [_item("A") | {"fixVersion": "kube 1.0.0"}, _item("B"),
+              _item("C") | {"fixVersion": "kube 1.0"},
+              _item("D") | {"fixVersion": "next release"}]
+    assert _keys(work_order(ranked, {i["key"]: i for i in ranked})[0]) == _keys(ranked)
+
+
+def test_multi_version_issue_uses_earliest_release_in_each_family_without_self_cycles() -> None:
+    ranked = [_item("LATE") | {"fixVersion": "kube 1.6"},
+              _item("MULTI") | {"fixVersions": ["kube 1.5", "kube 1.6", "envctl-gsk 1.1"]},
+              _item("ENV") | {"fixVersion": "envctl-gsk 1.0"}]
+    ordered, cycle = work_order(ranked, {i["key"]: i for i in ranked})
+    assert _keys(ordered) == ["ENV", "MULTI", "LATE"]
+    assert cycle == set()
+
+
+def test_done_work_and_epic_context_do_not_hold_back_a_later_release() -> None:
+    ranked = [_item("LATE") | {"fixVersion": "kube 1.6"},
+              _item("DONE", done=True) | {"fixVersion": "kube 1.5"},
+              _item("EPIC", type_="Epic") | {"fixVersion": "kube 1.4"}]
+    assert _keys(work_order(ranked, {i["key"]: i for i in ranked})[0]) == _keys(ranked)
+
+
+def test_blocker_against_release_order_flags_conflicting_tasks_and_keeps_downstream_after_them() -> None:
+    ranked = [_item("DOWN") | {"fixVersion": "kube 1.7"},
+              _item("EARLY", blocked_by=["LATE"]) | {"fixVersion": "kube 1.5"},
+              _item("LATE") | {"fixVersion": "kube 1.6"}]
+    ordered, cycle = work_order(ranked, {i["key"]: i for i in ranked})
+    assert _keys(ordered) == ["EARLY", "LATE", "DOWN"]
+    assert cycle == {"EARLY", "LATE"}
+
+
+def test_roadmap_version_order_preserves_selected_scope_and_parent_context() -> None:
+    from jira_workbench.roadmap import ordered_work
+
+    items = [_item("LATE", parent="E") | {"fixVersion": "kube 1.6"},
+             _item("EARLY", parent="F", scope="backlog") | {"fixVersion": "kube 1.5"}]
+    board = _board(["LATE"], ["EARLY"])
+    rows = ordered_work(build_roadmap(items, board))
+    assert [node.key for _, node in rows] == ["EARLY", "LATE"]
+    assert [[p.key for p in parents] for parents, _ in rows] == [["F"], ["E"]]
+    assert [n.key for _, n in ordered_work(build_roadmap(items, board, versions=["kube 1.6"]))] == ["LATE"]
+
+
+@pytest.mark.parametrize("release_count", [2, 10])
+def test_large_release_groups_have_linear_dependency_graph(release_count: int) -> None:
+    from jira_workbench.roadmap import _work_dependencies
+
+    items = [_item(f"T-{i}") | {"fixVersion": f"kube {i % release_count}.0"} for i in range(3000)]
+    by_key = {item["key"]: item for item in items}
+    dependencies = _work_dependencies(items, by_key)
+    assert len(dependencies) <= len(items) + release_count
+    assert sum(map(len, dependencies.values())) <= 2 * len(items)
+    ordered, cycles = work_order(items, by_key)
+    assert _keys(ordered) == [f"T-{i}" for release in range(release_count)
+                              for i in range(release, len(items), release_count)]
+    assert cycles == set()
+
+
+def test_ready_release_barrier_preserves_rank_against_independent_work() -> None:
+    items = [_item("LATE") | {"fixVersion": "kube 2"},
+             _item("EARLY") | {"fixVersion": "kube 1"}, _item("OTHER")]
+    ordered, cycles = work_order(items, {item["key"]: item for item in items})
+    assert _keys(ordered) == ["EARLY", "LATE", "OTHER"]
+    assert cycles == set()
+
+
+def test_shared_release_barrier_flags_only_actual_cycle_tasks() -> None:
+    items = [_item("DOWN") | {"fixVersion": "kube 3"},
+             _item("EARLY", blocked_by=["LATE"]) | {"fixVersion": "kube 1"},
+             _item("PEER") | {"fixVersion": "kube 1"},
+             _item("LATE") | {"fixVersion": "kube 2"}]
+    ordered, cycles = work_order(items, {item["key"]: item for item in items})
+    assert _keys(ordered) == ["PEER", "EARLY", "LATE", "DOWN"]
+    assert cycles == {"EARLY", "LATE"}

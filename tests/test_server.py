@@ -8147,3 +8147,26 @@ def test_child_form_keeps_inherited_priority_after_selecting_type(tmp_path, monk
     })
     assert 'name="priority" value="Low"' in response.text
     assert 'value="Already entered"' in response.text
+
+
+@pytest.mark.parametrize("conflicting_blocker", [False, True])
+def test_roadmap_numeric_release_order_is_rendered_with_cycle_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflicting_blocker: bool,
+) -> None:
+    from test_roadmap import _item
+
+    client = _roadmap_client(tmp_path, boards=[_roadmap_board("Team board", ["SAT-2", "SAT-1"])])
+    items = [
+        _item("SAT-2") | {"project": "SAT", "fixVersion": "kube 1.10"},
+        _item("SAT-1", blocked_by=["SAT-2"] if conflicting_blocker else []) | {"project": "SAT", "fixVersion": "kube 1.9"},
+    ]
+    monkeypatch.setattr(jira_workbench.server, "all_items", lambda *args: items)
+
+    response = client.get("/roadmap")
+
+    assert response.status_code == 200
+    assert "Earlier numeric versions first within each prefix" in response.text
+    keys = re.findall(r'roadmap-pos">\d+\.</span>.*?<a href="/items/([^"]+)">', response.text, re.S)
+    assert keys == (["SAT-2", "SAT-1"] if conflicting_blocker else ["SAT-1", "SAT-2"])
+    title = 'title="Conflicting blocker or version order: placed by rank"'
+    assert response.text.count(title) == (2 if conflicting_blocker else 0)
