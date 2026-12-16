@@ -308,7 +308,11 @@ visible parent, including across swimlanes.
 With a Jira board selected, each row shows its Active/Backlog Scope control,
 including when Scope is filtered to Active or Backlog. Changing it moves the
 issue in Jira immediately and preserves the current filters; an issue moved
-out of the selected scope disappears from that filtered list.
+out of the selected scope disappears from that filtered list. The pill shows
+“Moving…” while the request is pending and updates after server confirmation.
+Unfiltered swimlane views update in place; filtered or sectioned views refresh
+automatically while preserving the list scroll position. A failed or unconfirmed move keeps the last confirmed label and
+shows an inline error.
 
 ### Roadmap
 
@@ -642,6 +646,9 @@ The terminal UI continues to create issues immediately after confirmation.
 Use the CLI or web form to save a local draft.
 
 ## Development
+
+JavaScript UI regression tests use Node.js (22 in CI) without npm dependencies.
+They are skipped locally when Node.js is unavailable.
 
 ```bash
 python -m pip install -e ".[test,lint]" build
