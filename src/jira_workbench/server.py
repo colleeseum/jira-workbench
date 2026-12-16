@@ -7702,6 +7702,10 @@ def serve(
     server = _AnnouncingServer(uvicorn.Config(app, host=host, port=int(port), log_level="warning"))
     try:
         server.run()
+    except KeyboardInterrupt:
+        # Uvicorn may replay SIGINT after graceful shutdown; asyncio.Runner
+        # converts it to KeyboardInterrupt after cancelling its main task.
+        pass
     finally:
         if background_sync is not None:
             print("Stopping background refresh...", flush=True)

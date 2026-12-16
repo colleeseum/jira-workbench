@@ -8301,3 +8301,84 @@ def test_resolution_save_has_progress_feedback_in_list_and_detail(tmp_path: Path
         assert 'data-status-save-message role="status" hidden' in form
         assert "Saving locally…" in form
         assert "function jiraWbStatusSubmit(container)" in response.text
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_serve_suppresses_ctrl_c_exception_after_cleanup(tmp_path, monkeypatch, capsys, watch):
+    import asyncio
+    from jira_workbench import server
+
+    events = []
+
+    class FakeSync:
+        def start(self):
+            events.append("start")
+
+        def stop(self):
+            events.append("stop")
+
+    def interrupted_run(self):
+        try:
+            raise asyncio.CancelledError()
+        except asyncio.CancelledError as exc:
+            raise KeyboardInterrupt() from exc
+
+    monkeypatch.setattr(server._AnnouncingServer, "run", interrupted_run)
+    server.serve(tmp_path, "127.0.0.1", 0, background_sync=FakeSync() if watch else None)
+    captured = capsys.readouterr()
+    assert captured.out.count("Jira Workbench stopped.") == 1
+    assert captured.out.count("Stopping background refresh...") == int(watch)
+    assert captured.err == ""
+    assert events == (["start", "stop"] if watch else [])
+
+
+def test_serve_keeps_real_errors_visible_after_cleanup(tmp_path, monkeypatch, capsys):
+    from jira_workbench import server
+
+    events = []
+
+    class FakeSync:
+        def start(self):
+            events.append("start")
+
+        def stop(self):
+            events.append("stop")
+
+    def failed_run(self):
+        raise RuntimeError("Synthetic server failure")
+
+    monkeypatch.setattr(server._AnnouncingServer, "run", failed_run)
+    with pytest.raises(RuntimeError, match="Synthetic server failure"):
+        server.serve(tmp_path, "127.0.0.1", 0, background_sync=FakeSync())
+    assert events == ["start", "stop"]
+    assert capsys.readouterr().out.count("Jira Workbench stopped.") == 1
+
+
+def test_serve_handles_uvicorn_signal_replay_in_subprocess(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    script = '''
+import signal
+import sys
+from pathlib import Path
+from jira_workbench import server
+
+class SignalReplayServer(server._AnnouncingServer):
+    async def _serve(self, sockets=None):
+        self.handle_exit(signal.SIGINT, None)
+
+server._AnnouncingServer = SignalReplayServer
+server.serve(Path(sys.argv[1]), "127.0.0.1", 0)
+'''
+    env = {**os.environ, "PYTHONPATH": str(Path(jira_workbench.server.__file__).resolve().parents[1])}
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], env=env,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Shutting down Jira Workbench" in result.stdout
+    assert result.stdout.count("Jira Workbench stopped.") == 1
+    assert "Traceback" not in result.stderr
+    assert "KeyboardInterrupt" not in result.stderr

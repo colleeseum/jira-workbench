@@ -282,6 +282,10 @@ If a sync keeps the cache busy for more than five seconds, a retry page keeps
 your selected status and resolution without saving them. Retry explicitly after
 the sync finishes; nothing is pushed to Jira by this action.
 
+Press Ctrl-C to stop the web server. It announces shutdown, stops background
+refresh when enabled, and exits without a traceback for the interrupt. Server
+errors still propagate after cleanup.
+
 The web assignee editors use refreshed project members, excluding `exclude_assignees`.
 Former members remain visible on existing assignments and in filters, but are not offered
 for new assignments. The Assignee filter offers `(assigned)` to match anyone with an
