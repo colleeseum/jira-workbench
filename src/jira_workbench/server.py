@@ -13,6 +13,7 @@ import uuid
 from html.parser import HTMLParser
 from pathlib import Path
 from collections.abc import Callable
+from time import monotonic
 from types import FrameType
 from contextvars import ContextVar
 from typing import Any
@@ -2848,8 +2849,16 @@ function jiraWbStatusSelected(container, value) {
       var pills = resolutionContainer.querySelector('.pill-select-pills');
       if (pills) pills.innerHTML = '<span class="pill-select-empty">(none)</span>';
     }
-    jiraWbSubmitField(form);
+    jiraWbStatusSubmit(container);
   }
+}
+function jiraWbStatusSubmit(container) {
+  var form = container.closest('form');
+  if (form.dataset.saving) return;
+  form.dataset.saving = '1';
+  var message = form.querySelector('[data-status-save-message]');
+  if (message) message.hidden = false;
+  jiraWbSubmitField(form);
 }
 </script>
 """
@@ -3617,6 +3626,7 @@ def _status_pill_widget_html(
         resolution_template_id,
         single=True,
         value_field_name="resolution",
+        on_select="jiraWbStatusSubmit",
         placeholder="Resolution…",
     )
     return f"""
@@ -3626,6 +3636,7 @@ def _status_pill_widget_html(
       <span class="resolution-picker" style="display: none;">
         {resolution_div}
       </span>
+      <span data-status-save-message role="status" hidden>Saving locally… This may wait for a sync to finish.</span>
     </form>
     """
 
@@ -5765,6 +5776,31 @@ def render_assistant_page(
     return page(body, title="Assistant - Jira Workbench", active_nav="assistant", form_wrapped=False)
 
 
+STATUS_SYNC_WAIT_SECONDS = 5.0
+
+
+async def _status_sync_retry_page(request: Request) -> HTMLResponse:
+    """Preserve a status submission for explicit retry, without changing cache."""
+    submitted = await request.form()
+    inputs = "".join(
+        f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+        for name in ("status", "resolution", "return_to")
+        if isinstance(value := submitted.get(name), str)
+    )
+    body = f"""<h1>Status not saved yet</h1>
+      <p role="alert">A sync or another cache update is still running. Your status and resolution have not been saved.</p>
+      <p>Your selections are kept below. Retry after the sync finishes.</p>
+      <form method="post" action="{html.escape(request.url.path, quote=True)}">
+        {inputs}
+        <button type="submit">Retry saving status and resolution</button>
+      </form>
+      <p><a href="/">Back to items</a></p>"""
+    return HTMLResponse(
+        page(body, title="Status save waiting - Jira Workbench", form_wrapped=False),
+        status_code=503, headers={"Retry-After": "2"},
+    )
+
+
 def create_app(
     jira_dir: Path,
     config: WorkbenchConfig,
@@ -5783,12 +5819,16 @@ def create_app(
             return await call_next(request)
         from .sync import SyncLockBusy, sync_lock
 
+        status_save = re.fullmatch(r"/items/[^/]+/status", request.url.path) is not None
+        deadline = monotonic() + STATUS_SYNC_WAIT_SECONDS
         while True:
             guard = sync_lock(jira_dir, blocking=False)
             try:
                 guard.__enter__()
                 break
             except SyncLockBusy:
+                if status_save and monotonic() >= deadline:
+                    return await _status_sync_retry_page(request)
                 # Do not occupy a worker while waiting: many queued edits
                 # must not exhaust the pool needed by the lock holder.
                 await asyncio.sleep(.05)
